@@ -180,6 +180,19 @@ function Pump-AMRLauncherUI {
     }
 }
 
+function Get-AMRRoundedPath {
+    param([int]$X, [int]$Y, [int]$W, [int]$H, [int]$R)
+    $path = New-Object System.Drawing.Drawing2D.GraphicsPath
+    $r = [Math]::Max(1, [Math]::Min($R, [Math]::Min([int]($W / 2), [int]($H / 2))))
+    $d = $r * 2
+    $path.AddArc($X, $Y, $d, $d, 180, 90)
+    $path.AddArc($X + $W - $d, $Y, $d, $d, 270, 90)
+    $path.AddArc($X + $W - $d, $Y + $H - $d, $d, $d, 0, 90)
+    $path.AddArc($X, $Y + $H - $d, $d, $d, 90, 90)
+    $path.CloseFigure()
+    return ,$path
+}
+
 function Set-AMRLauncherRoundedRegion {
     param($Control, [int]$Radius = 12)
     try {
@@ -781,7 +794,8 @@ namespace AMR {
 
     # Premium glass launcher design (acrylic backdrop, rounded corners, utility palette).
     # Visual tuning constants. Glass tint alpha is the share of tint over the blurred backdrop (0-255).
-    $script:AMRGlassTintAlpha = 0xD0
+    $script:AMRGlassTintAlpha = 0x78
+    $script:AMRUseSystemBackdrop = $false
     $script:AMRHandoffFlavor = 1
     $script:AMRSurfaceColor = [System.Drawing.Color]::FromArgb(20, 27, 39)
     $script:AMRBoundsReady = $false
@@ -814,6 +828,31 @@ namespace AMR {
                 $g.DrawPath($pen, $gp)
                 $gp.Dispose()
             } finally { $pen.Dispose() }
+            $trackCtl = $script:ProgressTrack
+            if ($trackCtl -and $trackCtl.Visible) {
+                $trackPath = Get-AMRRoundedPath -X $trackCtl.Left -Y $trackCtl.Top -W $trackCtl.Width -H $trackCtl.Height -R 6
+                try {
+                    $trackBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 32, 43, 58))
+                    try { $g.FillPath($trackBrush, $trackPath) } finally { $trackBrush.Dispose() }
+                } finally { $trackPath.Dispose() }
+                $fillWidth = $script:ProgressFill.Width
+                if ($fillWidth -ge 2) {
+                    $fillPath = Get-AMRRoundedPath -X $trackCtl.Left -Y $trackCtl.Top -W $fillWidth -H $trackCtl.Height -R 6
+                    try {
+                        $fillBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 94, 231, 255))
+                        try { $g.FillPath($fillBrush, $fillPath) } finally { $fillBrush.Dispose() }
+                    } finally { $fillPath.Dispose() }
+                }
+            }
+            if ($script:AMRCaptionPanel -and $script:AMRCaptionPanel.Visible) {
+                $ruleBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 40, 52, 68))
+                try { $g.FillRectangle($ruleBrush, 1, 36, [Math]::Max(1, $paintSender.ClientSize.Width - 2), 1) } finally { $ruleBrush.Dispose() }
+                $closePath = Get-AMRRoundedPath -X $script:AMRCloseButton.Left -Y $script:AMRCloseButton.Top -W $script:AMRCloseButton.Width -H $script:AMRCloseButton.Height -R 6
+                try {
+                    $closeBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 34, 45, 60))
+                    try { $g.FillPath($closeBrush, $closePath) } finally { $closeBrush.Dispose() }
+                } finally { $closePath.Dispose() }
+            }
             if ($script:AMRRing) {
                 $ringPen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb([int]$script:AMRRing.Alpha, 94, 231, 255), 1)
                 try {
@@ -871,8 +910,10 @@ namespace AMR {
     $captionRule = New-Object System.Windows.Forms.Panel
     $captionRule.Location = New-Object System.Drawing.Point(1, 36)
     $captionRule.Size = New-Object System.Drawing.Size(588, 1)
-    $captionRule.BackColor = [System.Drawing.Color]::FromArgb(40, 52, 68)
+    $captionRule.BackColor = [System.Drawing.Color]::Transparent
     $form.Controls.Add($captionRule)
+    $script:AMRCaptionPanel = $caption
+    $script:AMRCaptionRule = $captionRule
 
     $closeButton = New-Object System.Windows.Forms.Button
     $closeButton.Location = New-Object System.Drawing.Point(552, 4)
@@ -880,12 +921,14 @@ namespace AMR {
     $closeButton.Text = [char]0x00D7
     $closeButton.Font = New-Object System.Drawing.Font('Segoe UI', 15)
     $closeButton.ForeColor = [System.Drawing.Color]::FromArgb(213, 224, 236)
-    $closeButton.BackColor = [System.Drawing.Color]::FromArgb(34, 45, 60)
+    $closeButton.BackColor = [System.Drawing.Color]::Transparent
     $closeButton.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
     $closeButton.FlatAppearance.BorderSize = 0
-    $closeButton.FlatAppearance.MouseOverBackColor = [System.Drawing.Color]::FromArgb(48, 62, 82)
+    $closeButton.FlatAppearance.MouseOverBackColor = [System.Drawing.Color]::Transparent
+    $closeButton.FlatAppearance.MouseDownBackColor = [System.Drawing.Color]::Transparent
     $closeButton.Add_Click({ $script:LauncherForm.Close() })
     $caption.Controls.Add($closeButton)
+    $script:AMRCloseButton = $closeButton
 
     $dragCaption = {
         if ($_.Button -eq [System.Windows.Forms.MouseButtons]::Left) {
@@ -921,8 +964,11 @@ namespace AMR {
             $ok = $false
             $dark = 1
             $kind = 3
-            $hrDark = [AMR.ToolProLauncherNative]::DwmSetWindowAttribute($hwndBackdrop, 20, [ref]$dark, 4)
-            $hrKind = [AMR.ToolProLauncherNative]::DwmSetWindowAttribute($hwndBackdrop, 38, [ref]$kind, 4)
+            $hrKind = -1
+            if ($script:AMRUseSystemBackdrop) {
+                $hrDark = [AMR.ToolProLauncherNative]::DwmSetWindowAttribute($hwndBackdrop, 20, [ref]$dark, 4)
+                $hrKind = [AMR.ToolProLauncherNative]::DwmSetWindowAttribute($hwndBackdrop, 38, [ref]$kind, 4)
+            }
             if ($hrKind -eq 0) {
                 $margins = New-Object AMR.MARGINS
                 $margins.Left = -1; $margins.Right = -1; $margins.Top = -1; $margins.Bottom = -1
@@ -1007,15 +1053,13 @@ namespace AMR {
     $script:ProgressTrack = New-Object System.Windows.Forms.Panel
     $script:ProgressTrack.Location = New-Object System.Drawing.Point(42, 187)
     $script:ProgressTrack.Size = New-Object System.Drawing.Size(440, 12)
-    $script:ProgressTrack.BackColor = [System.Drawing.Color]::FromArgb(32, 43, 58)
+    $script:ProgressTrack.BackColor = [System.Drawing.Color]::Transparent
     $form.Controls.Add($script:ProgressTrack)
-    Set-AMRLauncherRoundedRegion -Control $script:ProgressTrack -Radius 6
 
     $script:ProgressFill = New-Object System.Windows.Forms.Panel
     $script:ProgressFill.Location = New-Object System.Drawing.Point(0, 0)
     $script:ProgressFill.Size = New-Object System.Drawing.Size(0, 12)
-    $script:ProgressFill.BackColor = [System.Drawing.Color]::FromArgb(94, 231, 255)
-    $script:ProgressFill.Add_SizeChanged({ Set-AMRLauncherRoundedRegion -Control $script:ProgressFill -Radius 6 }.GetNewClosure())
+    $script:ProgressFill.BackColor = [System.Drawing.Color]::Transparent
     $script:ProgressTrack.Controls.Add($script:ProgressFill)
 
     $script:PercentLabel = New-Object System.Windows.Forms.Label
