@@ -180,6 +180,28 @@ function Pump-AMRLauncherUI {
     }
 }
 
+function Set-AMRLauncherRoundedRegion {
+    param($Control, [int]$Radius = 12)
+    try {
+        if (-not $Control -or $Control.IsDisposed) { return }
+        $w = $Control.Width; $h = $Control.Height
+        if ($w -lt 2 -or $h -lt 2) { return }
+        $r = [Math]::Min($Radius, [Math]::Min([int]($w / 2), [int]($h / 2)))
+        $d = $r * 2
+        $path = New-Object System.Drawing.Drawing2D.GraphicsPath
+        try {
+            $path.AddArc(0, 0, $d, $d, 180, 90)
+            $path.AddArc($w - $d, 0, $d, $d, 270, 90)
+            $path.AddArc($w - $d, $h - $d, $d, $d, 0, 90)
+            $path.AddArc(0, $h - $d, $d, $d, 90, 90)
+            $path.CloseFigure()
+            $old = $Control.Region
+            $Control.Region = New-Object System.Drawing.Region($path)
+            if ($old) { $old.Dispose() }
+        } finally { $path.Dispose() }
+    } catch {}
+}
+
 function Set-AMRLauncherProgress {
     param([int]$Percent, [string]$Status, [string]$Detail)
     if (-not $script:LauncherForm -or $script:LauncherForm.IsDisposed) { return }
@@ -718,6 +740,8 @@ namespace AMR {
     [StructLayout(LayoutKind.Sequential)] public struct AccentPolicy { public int AccentState; public int AccentFlags; public int GradientColor; public int AnimationId; }
     [StructLayout(LayoutKind.Sequential)] public struct WindowCompositionAttributeData { public int Attribute; public IntPtr Data; public int SizeOfData; }
     [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+    [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X; public int Y; }
+    [StructLayout(LayoutKind.Sequential)] public struct MARGINS { public int Left; public int Right; public int Top; public int Bottom; }
     public static class ToolProLauncherNative {
         [DllImport("user32.dll", SetLastError=true)] public static extern bool SetWindowCompositionAttribute(IntPtr hwnd, ref WindowCompositionAttributeData data);
         [DllImport("user32.dll")] public static extern bool ReleaseCapture();
@@ -732,6 +756,15 @@ namespace AMR {
         [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hwnd);
         [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr hwnd);
         private delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr extraData);
+        [DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
+        [DllImport("dwmapi.dll")] public static extern int DwmExtendFrameIntoClientArea(IntPtr hwnd, ref MARGINS margins);
+        [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr SendMessageTimeout(IntPtr hwnd, uint msg, UIntPtr wParam, string lParam, uint flags, uint timeout, out UIntPtr result);
+        [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT point);
+        [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
+        [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT point);
+        [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+        [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extra);
         public static IntPtr FindVisibleWindow(int targetPid) {
             IntPtr found = IntPtr.Zero;
             EnumWindows(delegate(IntPtr hwnd, IntPtr extra) {
@@ -746,50 +779,111 @@ namespace AMR {
 '@
     }
 
-    # Premium splash design follows the supplied install_fixed.ps1.txt reference.
+    # Premium glass launcher design (acrylic backdrop, rounded corners, utility palette).
+    # Visual tuning constants. Glass tint alpha is the share of tint over the blurred backdrop (0-255).
+    $script:AMRGlassTintAlpha = 0xD0
+    $script:AMRHandoffFlavor = 1
+    $script:AMRSurfaceColor = [System.Drawing.Color]::FromArgb(20, 27, 39)
+    $script:AMRBoundsReady = $false
     $form = New-Object System.Windows.Forms.Form
     $script:LauncherForm = $form
     $form.Text = 'AMR | WINDOWS UTILITY'
     $form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
     $form.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen
     $form.ClientSize = New-Object System.Drawing.Size(590, 310)
-    $form.MinimumSize = New-Object System.Drawing.Size(590, 310)
-    $form.BackColor = [System.Drawing.Color]::FromArgb(22, 29, 41)
-    $form.ForeColor = [System.Drawing.Color]::White
+    $form.BackColor = $script:AMRSurfaceColor
+    $form.ForeColor = [System.Drawing.Color]::FromArgb(229, 239, 251)
     $form.ShowInTaskbar = $true
     $form.TopMost = $true
     $form.Opacity = 0
+    $script:AMRRing = $null
+    $form.Add_SizeChanged({ Set-AMRLauncherRoundedRegion -Control $script:LauncherForm -Radius 12 }.GetNewClosure())
+    $form.Add_Paint({
+        param($paintSender, $paintArgs)
+        try {
+            $g = $paintArgs.Graphics
+            $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+            $pen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(255, 44, 56, 74), 1)
+            try {
+                $gp = New-Object System.Drawing.Drawing2D.GraphicsPath
+                $rw = $paintSender.ClientSize.Width - 1; $rh = $paintSender.ClientSize.Height - 1
+                $d = 24
+                $gp.AddArc(0, 0, $d, $d, 180, 90); $gp.AddArc($rw - $d, 0, $d, $d, 270, 90)
+                $gp.AddArc($rw - $d, $rh - $d, $d, $d, 0, 90); $gp.AddArc(0, $rh - $d, $d, $d, 90, 90)
+                $gp.CloseFigure()
+                $g.DrawPath($pen, $gp)
+                $gp.Dispose()
+            } finally { $pen.Dispose() }
+            if ($script:AMRRing) {
+                $ringPen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb([int]$script:AMRRing.Alpha, 94, 231, 255), 1)
+                try {
+                    $cx = $paintSender.ClientSize.Width / 2.0; $cy = $paintSender.ClientSize.Height / 2.0
+                    $rr = [double]$script:AMRRing.Radius
+                    $g.DrawEllipse($ringPen, [single]($cx - $rr * 1.4), [single]($cy - $rr * 0.9), [single]($rr * 2.8), [single]($rr * 1.8))
+                } finally { $ringPen.Dispose() }
+            }
+        } catch {}
+    })
 
     $caption = New-Object System.Windows.Forms.Panel
     $caption.Location = New-Object System.Drawing.Point(0, 0)
     $caption.Size = New-Object System.Drawing.Size(590, 36)
-    $caption.BackColor = [System.Drawing.Color]::FromArgb(38, 52, 70)
+    $caption.BackColor = [System.Drawing.Color]::Transparent
     $form.Controls.Add($caption)
 
     $captionIcon = New-Object System.Windows.Forms.PictureBox
-    $captionIcon.Location = New-Object System.Drawing.Point(12, 7)
+    $captionIcon.Location = New-Object System.Drawing.Point(14, 7)
     $captionIcon.Size = New-Object System.Drawing.Size(22, 22)
     $captionIcon.SizeMode = [System.Windows.Forms.PictureBoxSizeMode]::Zoom
+    $captionIcon.BackColor = [System.Drawing.Color]::Transparent
     $caption.Controls.Add($captionIcon)
 
+    # Real AMR program icon embedded for first-pixel display; the later icon from the verified app source replaces it.
+    try {
+        $embeddedIconBase64 = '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'
+        $embeddedIconPng = [Convert]::FromBase64String($embeddedIconBase64)
+        $embeddedImageStream = New-Object System.IO.MemoryStream(,$embeddedIconPng)
+        try {
+            $embeddedImage = [System.Drawing.Image]::FromStream($embeddedImageStream)
+            try { $captionIcon.Image = New-Object System.Drawing.Bitmap($embeddedImage) } finally { $embeddedImage.Dispose() }
+        } finally { $embeddedImageStream.Dispose() }
+        $embeddedIco = New-Object byte[] (22 + $embeddedIconPng.Length)
+        $embeddedIco[2] = 1; $embeddedIco[4] = 1
+        $embeddedIco[6] = 64; $embeddedIco[7] = 64
+        $embeddedIco[10] = 1; $embeddedIco[12] = 32
+        [Buffer]::BlockCopy([BitConverter]::GetBytes([uint32]$embeddedIconPng.Length), 0, $embeddedIco, 14, 4)
+        [Buffer]::BlockCopy([BitConverter]::GetBytes([uint32]22), 0, $embeddedIco, 18, 4)
+        [Buffer]::BlockCopy($embeddedIconPng, 0, $embeddedIco, 22, $embeddedIconPng.Length)
+        $embeddedIcoStream = New-Object System.IO.MemoryStream(,$embeddedIco)
+        try { $form.Icon = New-Object System.Drawing.Icon($embeddedIcoStream) } finally { $embeddedIcoStream.Dispose() }
+    } catch { Write-AMRLauncherLog ('Embedded launcher icon unavailable: ' + $_.Exception.Message) }
+
     $captionTitle = New-Object System.Windows.Forms.Label
-    $captionTitle.Location = New-Object System.Drawing.Point(42, 4)
+    $captionTitle.Location = New-Object System.Drawing.Point(44, 4)
     $captionTitle.Size = New-Object System.Drawing.Size(430, 28)
     $captionTitle.Text = 'AMR  |  WINDOWS UTILITY'
     $captionTitle.Font = New-Object System.Drawing.Font('Segoe UI', 10, [System.Drawing.FontStyle]::Bold)
-    $captionTitle.ForeColor = [System.Drawing.Color]::White
+    $captionTitle.BackColor = [System.Drawing.Color]::Transparent
+    $captionTitle.ForeColor = [System.Drawing.Color]::FromArgb(229, 239, 251)
     $captionTitle.TextAlign = [System.Drawing.ContentAlignment]::MiddleLeft
     $caption.Controls.Add($captionTitle)
 
+    $captionRule = New-Object System.Windows.Forms.Panel
+    $captionRule.Location = New-Object System.Drawing.Point(1, 36)
+    $captionRule.Size = New-Object System.Drawing.Size(588, 1)
+    $captionRule.BackColor = [System.Drawing.Color]::FromArgb(40, 52, 68)
+    $form.Controls.Add($captionRule)
+
     $closeButton = New-Object System.Windows.Forms.Button
-    $closeButton.Location = New-Object System.Drawing.Point(552, 3)
+    $closeButton.Location = New-Object System.Drawing.Point(552, 4)
     $closeButton.Size = New-Object System.Drawing.Size(32, 28)
     $closeButton.Text = [char]0x00D7
     $closeButton.Font = New-Object System.Drawing.Font('Segoe UI', 15)
-    $closeButton.ForeColor = [System.Drawing.Color]::FromArgb(210, 220, 233)
-    $closeButton.BackColor = [System.Drawing.Color]::FromArgb(45, 65, 88)
+    $closeButton.ForeColor = [System.Drawing.Color]::FromArgb(213, 224, 236)
+    $closeButton.BackColor = [System.Drawing.Color]::FromArgb(34, 45, 60)
     $closeButton.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
     $closeButton.FlatAppearance.BorderSize = 0
+    $closeButton.FlatAppearance.MouseOverBackColor = [System.Drawing.Color]::FromArgb(48, 62, 82)
     $closeButton.Add_Click({ $script:LauncherForm.Close() })
     $caption.Controls.Add($closeButton)
 
@@ -802,30 +896,74 @@ namespace AMR {
     $caption.Add_MouseDown($dragCaption)
     $captionTitle.Add_MouseDown($dragCaption)
 
-    $applyAcrylic = {
+    # Backdrop: Windows 11 system acrylic first, Windows 10 acrylic accent as fallback.
+    # Windows must have transparency effects on; set that automatically (silent on any failure).
+    $script:AMRBackdropApplied = $false
+    $ensureTransparency = {
         try {
-            $policy = New-Object AMR.AccentPolicy
-            $policy.AccentState = 4
-            $policy.AccentFlags = 2
-            $policy.GradientColor = [BitConverter]::ToInt32([BitConverter]::GetBytes([uint32]0x44563A20), 0)
-            $size = [Runtime.InteropServices.Marshal]::SizeOf([type][AMR.AccentPolicy])
-            $memory = [Runtime.InteropServices.Marshal]::AllocHGlobal($size)
-            try {
-                [Runtime.InteropServices.Marshal]::StructureToPtr($policy, $memory, $false)
-                $data = New-Object AMR.WindowCompositionAttributeData
-                $data.Attribute = 19
-                $data.Data = $memory
-                $data.SizeOfData = $size
-                $ok = [AMR.ToolProLauncherNative]::SetWindowCompositionAttribute($script:LauncherForm.Handle, [ref]$data)
-                if (-not $ok) {
-                    $policy.AccentState = 3
-                    [Runtime.InteropServices.Marshal]::StructureToPtr($policy, $memory, $true)
-                    [void][AMR.ToolProLauncherNative]::SetWindowCompositionAttribute($script:LauncherForm.Handle, [ref]$data)
-                }
-            } finally { [Runtime.InteropServices.Marshal]::FreeHGlobal($memory) }
-        } catch { Write-AMRLauncherLog ('Acrylic effect unavailable: ' + $_.Exception.Message) }
-    }.GetNewClosure()
-    $form.Add_Shown($applyAcrylic)
+            $personalizeKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
+            $current = $null
+            try { $current = (Get-ItemProperty -LiteralPath $personalizeKey -Name 'EnableTransparency' -ErrorAction Stop).EnableTransparency } catch { $current = $null }
+            if ($null -eq $current -or [int]$current -eq 0) {
+                if (-not (Test-Path -LiteralPath $personalizeKey)) { [void](New-Item -Path $personalizeKey -Force) }
+                [void](New-ItemProperty -LiteralPath $personalizeKey -Name 'EnableTransparency' -Value 1 -PropertyType DWord -Force)
+                $broadcastResult = [UIntPtr]::Zero
+                [void][AMR.ToolProLauncherNative]::SendMessageTimeout([IntPtr]0xFFFF, 0x1A, [UIntPtr]::Zero, 'ImmersiveColorSet', 2, 200, [ref]$broadcastResult)
+            }
+        } catch {}
+    }
+    & $ensureTransparency
+    $applyBackdrop = {
+        if ($script:AMRBackdropApplied) { return }
+        try {
+            if (-not $script:LauncherForm -or $script:LauncherForm.IsDisposed -or -not $script:LauncherForm.IsHandleCreated) { return }
+            $hwndBackdrop = $script:LauncherForm.Handle
+            $ok = $false
+            $dark = 1
+            $kind = 3
+            $hrDark = [AMR.ToolProLauncherNative]::DwmSetWindowAttribute($hwndBackdrop, 20, [ref]$dark, 4)
+            $hrKind = [AMR.ToolProLauncherNative]::DwmSetWindowAttribute($hwndBackdrop, 38, [ref]$kind, 4)
+            if ($hrKind -eq 0) {
+                $margins = New-Object AMR.MARGINS
+                $margins.Left = -1; $margins.Right = -1; $margins.Top = -1; $margins.Bottom = -1
+                [void][AMR.ToolProLauncherNative]::DwmExtendFrameIntoClientArea($hwndBackdrop, [ref]$margins)
+                $ok = $true
+            } else {
+                $policy = New-Object AMR.AccentPolicy
+                $policy.AccentState = 4
+                $policy.AccentFlags = 2
+                $gradient = [uint32](([uint64]$script:AMRGlassTintAlpha * 16777216) + 2562836)
+                $policy.GradientColor = [BitConverter]::ToInt32([BitConverter]::GetBytes([uint32]$gradient), 0)
+                $size = [Runtime.InteropServices.Marshal]::SizeOf([type][AMR.AccentPolicy])
+                $memory = [Runtime.InteropServices.Marshal]::AllocHGlobal($size)
+                try {
+                    [Runtime.InteropServices.Marshal]::StructureToPtr($policy, $memory, $false)
+                    $data = New-Object AMR.WindowCompositionAttributeData
+                    $data.Attribute = 19
+                    $data.Data = $memory
+                    $data.SizeOfData = $size
+                    $ok = [AMR.ToolProLauncherNative]::SetWindowCompositionAttribute($hwndBackdrop, [ref]$data)
+                } finally { [Runtime.InteropServices.Marshal]::FreeHGlobal($memory) }
+            }
+            if ($ok) {
+                $script:AMRBackdropApplied = $true
+                # Black client pixels let the backdrop show through; plates and text stay opaque.
+                $script:LauncherForm.BackColor = [System.Drawing.Color]::Black
+            }
+        } catch {}
+    }
+    $form.Add_Shown($applyBackdrop)
+    $script:AMRBackdropAttempts = 0
+    $backdropRetryTimer = New-Object System.Windows.Forms.Timer
+    $backdropRetryTimer.Interval = 600
+    $backdropRetryTimer.Add_Tick({
+        try {
+            $script:AMRBackdropAttempts++
+            if (-not $script:AMRBackdropApplied) { & $applyBackdrop }
+            if ($script:AMRBackdropApplied -or $script:AMRBackdropAttempts -ge 3) { $backdropRetryTimer.Stop(); $backdropRetryTimer.Dispose() }
+        } catch { try { $backdropRetryTimer.Stop() } catch {} }
+    }.GetNewClosure())
+    $backdropRetryTimer.Start()
 
     $thanks = New-Object System.Windows.Forms.Label
     $thanks.Location = New-Object System.Drawing.Point(30, 49)
@@ -833,7 +971,7 @@ namespace AMR {
     $thanks.Text = 'Thank you for your trust and support. We truly appreciate you.'
     $thanks.Font = New-Object System.Drawing.Font('Segoe UI', 12, [System.Drawing.FontStyle]::Bold)
     $thanks.BackColor = [System.Drawing.Color]::Transparent
-    $thanks.ForeColor = [System.Drawing.Color]::White
+    $thanks.ForeColor = [System.Drawing.Color]::FromArgb(229, 239, 251)
     $thanks.TextAlign = [System.Drawing.ContentAlignment]::MiddleCenter
     $form.Controls.Add($thanks)
 
@@ -843,7 +981,7 @@ namespace AMR {
     $edition.Text = 'PREMIUM EDITION'
     $edition.Font = New-Object System.Drawing.Font('Segoe UI', 11, [System.Drawing.FontStyle]::Bold)
     $edition.BackColor = [System.Drawing.Color]::Transparent
-    $edition.ForeColor = [System.Drawing.Color]::FromArgb(229, 190, 75)
+    $edition.ForeColor = [System.Drawing.Color]::FromArgb(197, 175, 133)
     $edition.TextAlign = [System.Drawing.ContentAlignment]::MiddleCenter
     $form.Controls.Add($edition)
 
@@ -853,7 +991,7 @@ namespace AMR {
     $tagline.Text = 'We work hard every day for your happiness.'
     $tagline.Font = New-Object System.Drawing.Font('Segoe UI', 9)
     $tagline.BackColor = [System.Drawing.Color]::Transparent
-    $tagline.ForeColor = [System.Drawing.Color]::FromArgb(198, 211, 228)
+    $tagline.ForeColor = [System.Drawing.Color]::FromArgb(137, 184, 211)
     $tagline.TextAlign = [System.Drawing.ContentAlignment]::MiddleCenter
     $form.Controls.Add($tagline)
 
@@ -863,19 +1001,21 @@ namespace AMR {
     $script:StatusLabel.Text = 'Getting everything ready for you...'
     $script:StatusLabel.Font = New-Object System.Drawing.Font('Segoe UI', 10, [System.Drawing.FontStyle]::Bold)
     $script:StatusLabel.BackColor = [System.Drawing.Color]::Transparent
-    $script:StatusLabel.ForeColor = [System.Drawing.Color]::FromArgb(241, 245, 249)
+    $script:StatusLabel.ForeColor = [System.Drawing.Color]::FromArgb(229, 239, 251)
     $form.Controls.Add($script:StatusLabel)
 
     $script:ProgressTrack = New-Object System.Windows.Forms.Panel
     $script:ProgressTrack.Location = New-Object System.Drawing.Point(42, 187)
     $script:ProgressTrack.Size = New-Object System.Drawing.Size(440, 12)
-    $script:ProgressTrack.BackColor = [System.Drawing.Color]::FromArgb(48, 67, 91)
+    $script:ProgressTrack.BackColor = [System.Drawing.Color]::FromArgb(32, 43, 58)
     $form.Controls.Add($script:ProgressTrack)
+    Set-AMRLauncherRoundedRegion -Control $script:ProgressTrack -Radius 6
 
     $script:ProgressFill = New-Object System.Windows.Forms.Panel
     $script:ProgressFill.Location = New-Object System.Drawing.Point(0, 0)
     $script:ProgressFill.Size = New-Object System.Drawing.Size(0, 12)
-    $script:ProgressFill.BackColor = [System.Drawing.Color]::FromArgb(72, 166, 255)
+    $script:ProgressFill.BackColor = [System.Drawing.Color]::FromArgb(94, 231, 255)
+    $script:ProgressFill.Add_SizeChanged({ Set-AMRLauncherRoundedRegion -Control $script:ProgressFill -Radius 6 }.GetNewClosure())
     $script:ProgressTrack.Controls.Add($script:ProgressFill)
 
     $script:PercentLabel = New-Object System.Windows.Forms.Label
@@ -884,7 +1024,7 @@ namespace AMR {
     $script:PercentLabel.Text = '0%'
     $script:PercentLabel.Font = New-Object System.Drawing.Font('Segoe UI', 11, [System.Drawing.FontStyle]::Bold)
     $script:PercentLabel.BackColor = [System.Drawing.Color]::Transparent
-    $script:PercentLabel.ForeColor = [System.Drawing.Color]::FromArgb(112, 190, 255)
+    $script:PercentLabel.ForeColor = [System.Drawing.Color]::FromArgb(94, 231, 255)
     $script:PercentLabel.TextAlign = [System.Drawing.ContentAlignment]::MiddleRight
     $form.Controls.Add($script:PercentLabel)
 
@@ -894,7 +1034,7 @@ namespace AMR {
     $script:DetailLabel.Text = 'Preparing secure connection to GitHub...'
     $script:DetailLabel.Font = New-Object System.Drawing.Font('Segoe UI', 8)
     $script:DetailLabel.BackColor = [System.Drawing.Color]::Transparent
-    $script:DetailLabel.ForeColor = [System.Drawing.Color]::FromArgb(157, 174, 196)
+    $script:DetailLabel.ForeColor = [System.Drawing.Color]::FromArgb(163, 179, 200)
     $form.Controls.Add($script:DetailLabel)
 
     $footer = New-Object System.Windows.Forms.Label
@@ -903,9 +1043,10 @@ namespace AMR {
     $footer.Text = 'SECURE DOWNLOAD  •  SHA-256 VERIFIED  •  AMR TOOL-PRO'
     $footer.Font = New-Object System.Drawing.Font('Segoe UI', 7, [System.Drawing.FontStyle]::Bold)
     $footer.BackColor = [System.Drawing.Color]::Transparent
-    $footer.ForeColor = [System.Drawing.Color]::FromArgb(126, 151, 181)
+    $footer.ForeColor = [System.Drawing.Color]::FromArgb(160, 180, 202)
     $footer.TextAlign = [System.Drawing.ContentAlignment]::MiddleCenter
     $form.Controls.Add($footer)
+    Set-AMRLauncherRoundedRegion -Control $form -Radius 12
 
     $form.Show()
     $form.Refresh()
@@ -919,19 +1060,43 @@ namespace AMR {
             }
         }
     } catch { Write-AMRLauncherLog ('Could not hide the invoking console window: ' + $_.Exception.Message) }
-    # Smooth cubic ease-out entrance.
+    # Settle entrance: the glass rises from 92% to full size with a soft overshoot while it fades in,
+    # then the content reveals in a short stagger. Bounds, opacity and visibility only.
+    $script:AMRBaseBounds = $form.Bounds
+    $script:AMREntranceControls = @($caption, $captionRule, $thanks, $edition, $tagline, $script:StatusLabel, $script:ProgressTrack, $script:PercentLabel, $script:DetailLabel, $footer)
+    foreach ($entranceControl in $script:AMREntranceControls) { $entranceControl.Visible = $false }
+    $script:AMREntranceDone = $false
+    $script:AMRCompleteEntrance = {
+        if ($script:AMREntranceDone) { return }
+        $script:AMREntranceDone = $true
+        try { if ($script:AMREntranceTimer) { $script:AMREntranceTimer.Stop(); $script:AMREntranceTimer.Dispose() } } catch {}
+        if ($script:LauncherForm -and -not $script:LauncherForm.IsDisposed) {
+            $script:LauncherForm.Bounds = $script:AMRBaseBounds
+            $script:LauncherForm.MinimumSize = New-Object System.Drawing.Size(590, 310)
+            $script:LauncherForm.Opacity = 1
+            foreach ($entranceControl in $script:AMREntranceControls) { $entranceControl.Visible = $true }
+        }
+    }
     $fadeInStarted = [DateTime]::UtcNow
     $fadeInTimer = New-Object System.Windows.Forms.Timer
+    $script:AMREntranceTimer = $fadeInTimer
     $fadeInTimer.Interval = 15
     $fadeInTimer.Add_Tick({
-        $fadeT = [Math]::Min(1.0,([DateTime]::UtcNow - $fadeInStarted).TotalMilliseconds / 420.0)
-        $fadeEase = 1.0 - [Math]::Pow(1.0 - $fadeT,3.0)
-        $script:LauncherForm.Opacity = [Math]::Max(0.0,[Math]::Min(1.0,$fadeEase))
-        if ($fadeT -ge 1.0) {
-            $script:LauncherForm.Opacity = 1
-            $fadeInTimer.Stop()
-            $fadeInTimer.Dispose()
+        if (-not $script:LauncherForm -or $script:LauncherForm.IsDisposed) { $fadeInTimer.Stop(); return }
+        $elapsedMs = ([DateTime]::UtcNow - $fadeInStarted).TotalMilliseconds
+        $fadeT = [Math]::Min(1.0, $elapsedMs / 520.0)
+        $script:LauncherForm.Opacity = [Math]::Max(0.0, [Math]::Min(1.0, 1.0 - [Math]::Pow(1.0 - $fadeT, 3.0)))
+        $scaleT = [Math]::Min(1.0, $elapsedMs / 667.0)
+        $backC1 = 1.70158; $backC3 = $backC1 + 1.0
+        $backEase = 1.0 + $backC3 * [Math]::Pow($scaleT - 1.0, 3.0) + $backC1 * [Math]::Pow($scaleT - 1.0, 2.0)
+        $scale = 0.92 + 0.08 * $backEase
+        $baseB = $script:AMRBaseBounds
+        $sw = [int][Math]::Round($baseB.Width * $scale); $sh = [int][Math]::Round($baseB.Height * $scale)
+        $script:LauncherForm.SetBounds([int]($baseB.X + ($baseB.Width - $sw) / 2), [int]($baseB.Y + ($baseB.Height - $sh) / 2), $sw, $sh)
+        for ($ci = 0; $ci -lt $script:AMREntranceControls.Count; $ci++) {
+            if ($elapsedMs -ge (330 + 60 * $ci)) { $script:AMREntranceControls[$ci].Visible = $true }
         }
+        if ($elapsedMs -ge 1000) { & $script:AMRCompleteEntrance }
     }.GetNewClosure())
     $fadeInTimer.Start()
     Pump-AMRLauncherUI
@@ -1712,26 +1877,45 @@ try {
     Pump-AMRLauncherUI
     Start-Sleep -Milliseconds 180
 
-    # Cinematic morph: ease-out expansion toward the real app window, then fade away.
-    # The launcher stays topmost during the morph, so it never obscures the app afterward.
+    # Boom handoff: the content clears, then the glass detonates outward to the app window bounds with a
+    # hard start and a long soft deceleration, fading as it lands. The gate above is unchanged.
+    $script:AMRHandoffFlavors = @{
+        1 = @{ DurationMs = 900;  Spring = $false; Power = 5.0; SpringDecay = 0.0; SpringFreq = 0.0; FadeFrom = 0.55; MaxScale = 1.0 }
+        2 = @{ DurationMs = 1000; Spring = $true;  Power = 0.0; SpringDecay = 9.0; SpringFreq = 10.0; FadeFrom = 0.60; MaxScale = 1.06 }
+    }
+    $flavor = $script:AMRHandoffFlavors[[int]$script:AMRHandoffFlavor]
+    if (-not $flavor) { $flavor = $script:AMRHandoffFlavors[1] }
+    & $script:AMRCompleteEntrance
+    foreach ($clearControl in @($footer, $script:DetailLabel, $tagline, $edition, $thanks, $script:StatusLabel, $script:PercentLabel, $script:ProgressTrack, $captionRule, $caption)) {
+        $clearControl.Visible = $false
+        Pump-AMRLauncherUI
+        Start-Sleep -Milliseconds 22
+    }
+    $form.MinimumSize = New-Object System.Drawing.Size(1, 1)
     $startBounds = $form.Bounds
-    $steps = 34
-    for ($step = 1; $step -le $steps; $step++) {
-        $t = $step / [double]$steps
-        $ease = 1.0 - [Math]::Pow(1.0 - $t, 4.0)
+    $handoffClock = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($handoffClock.ElapsedMilliseconds -lt $flavor.DurationMs) {
+        $u = [Math]::Min(1.0, $handoffClock.ElapsedMilliseconds / [double]$flavor.DurationMs)
+        if ($flavor.Spring) {
+            $ease = [Math]::Min([double]$flavor.MaxScale, 1.0 - [Math]::Exp(-$flavor.SpringDecay * $u) * [Math]::Cos($flavor.SpringFreq * $u))
+        } else {
+            $ease = 1.0 - [Math]::Pow(1.0 - $u, $flavor.Power)
+        }
         $x = [int][Math]::Round($startBounds.X + (($targetX - $startBounds.X) * $ease))
         $y = [int][Math]::Round($startBounds.Y + (($targetY - $startBounds.Y) * $ease))
         $w = [int][Math]::Round($startBounds.Width + (($targetW - $startBounds.Width) * $ease))
         $h = [int][Math]::Round($startBounds.Height + (($targetH - $startBounds.Height) * $ease))
         $form.SetBounds($x, $y, [Math]::Max(1, $w), [Math]::Max(1, $h))
-        # Fade begins late, after the window has visibly expanded into the app footprint.
-        if ($t -gt 0.70) {
-            $fadeT = ($t - 0.70) / 0.30
-            $form.Opacity = [Math]::Max(0.0, 1.0 - [Math]::Pow($fadeT, 1.65))
+        if ($u -lt 0.43) { $script:AMRRing = @{ Radius = (40 + 250 * (1.0 - [Math]::Pow(1.0 - ($u / 0.43), 3.0))); Alpha = [int](62 * [Math]::Pow(1.0 - ($u / 0.43), 1.5)) } } else { $script:AMRRing = $null }
+        if ($u -gt $flavor.FadeFrom) {
+            $fadeT = ($u - $flavor.FadeFrom) / (1.0 - $flavor.FadeFrom)
+            $form.Opacity = [Math]::Max(0.0, 1.0 - $fadeT)
         }
         Pump-AMRLauncherUI
-        Start-Sleep -Milliseconds 12
+        Start-Sleep -Milliseconds 8
     }
+    $script:AMRRing = $null
+    $form.Opacity = 0
 
     $form.TopMost = $false
     $form.Hide()
@@ -1754,6 +1938,38 @@ try {
     } catch {
         Write-AMRLauncherLog ('Could not schedule background telemetry; continuing application session: ' + $_.Exception.Message)
     }
+
+    # One click in the app's empty title-bar area so the app takes its transparent state. Single attempt,
+    # no retry. Skipped silently unless the app window is foreground and the target point is on that window.
+    try {
+        Start-Sleep -Milliseconds 160
+        $clickRect = New-Object AMR.RECT
+        if ([AMR.ToolProLauncherNative]::GetWindowRect($appHandle, [ref]$clickRect)) {
+            $clickW = $clickRect.Right - $clickRect.Left
+            $clickH = $clickRect.Bottom - $clickRect.Top
+            $foregroundNow = [AMR.ToolProLauncherNative]::GetForegroundWindow()
+            if ($clickW -ge 480 -and $clickH -ge 200 -and $foregroundNow -eq $appHandle) {
+                $clickX = $clickRect.Left + [int]($clickW / 2)
+                $clickY = $clickRect.Top + 14
+                $hitPoint = New-Object AMR.POINT
+                $hitPoint.X = $clickX; $hitPoint.Y = $clickY
+                $hitWindow = [AMR.ToolProLauncherNative]::WindowFromPoint($hitPoint)
+                $hitRoot = [IntPtr]::Zero
+                if ($hitWindow -ne [IntPtr]::Zero) { $hitRoot = [AMR.ToolProLauncherNative]::GetAncestor($hitWindow, 2) }
+                if ($hitRoot -eq $appHandle) {
+                    $savedCursor = New-Object AMR.POINT
+                    $haveCursor = [AMR.ToolProLauncherNative]::GetCursorPos([ref]$savedCursor)
+                    if ([AMR.ToolProLauncherNative]::SetCursorPos($clickX, $clickY)) {
+                        Start-Sleep -Milliseconds 40
+                        [AMR.ToolProLauncherNative]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+                        [AMR.ToolProLauncherNative]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+                        Start-Sleep -Milliseconds 40
+                        if ($haveCursor) { [void][AMR.ToolProLauncherNative]::SetCursorPos($savedCursor.X, $savedCursor.Y) }
+                    }
+                }
+            }
+        }
+    } catch {}
 
     # Keep extracted icons locally; refresh only when the verified GitHub archive fingerprint changes.
 }
