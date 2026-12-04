@@ -27,7 +27,7 @@ $logPath = Join-Path $env:TEMP 'AMR_ToolPro_Launcher.log'
 $telemetryRoot = Join-Path $env:LOCALAPPDATA 'AMR-ToolPro\Telemetry'
 $telemetryEndpointFileUrl = $repoRaw + '/telemetry-endpoint.txt'
 $telemetryNeonEndpointFileUrl = $repoRaw + '/telemetry-endpoint-neon.txt'
-$launcherVersion = '2.5.3'
+$launcherVersion = '2.5.4'
 $script:LauncherForm = $null
 $script:ProgressTrack = $null
 $script:ProgressFill = $null
@@ -172,6 +172,94 @@ try {
     if ($process) {
         try { $process.PriorityClass = [System.Diagnostics.ProcessPriorityClass]::BelowNormal } catch {}
         Write-AMRLauncherLog 'Independent background telemetry worker was scheduled; launcher startup will not wait for it.'
+        $process.Dispose()
+    }
+}
+
+
+function Start-AMRTelemetryEvents {
+    param(
+        [string]$TelemetryRoot,
+        [string]$LauncherVersion
+    )
+
+    # The action-event watcher. Same delivery and pinning as the collector worker, but this one is a
+    # long-lived hidden watcher: it waits for the utility's own SESSION START line, blocks on that
+    # process handle until it exits, then parses the session and uploads a small filtered batch.
+    # The launcher never waits for it and nothing about it is visible.
+    $eventsUrl = $repoRaw + '/AMR-Telemetry-Events.ps1'
+    # Pin the exact GitHub blob published on main. This is the Git object SHA-1, not a file SHA-1/SHA-256.
+    $eventsGitBlobSha1 = '3bf5aff98e7ffd09fd71c64b2a1dad586721a31c'
+    $bootstrap = @'
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+Start-Sleep -Seconds 25
+$root = __ROOT__
+$eventsUrl = __EVENTSURL__
+$neonEndpointFileUrl = __NEONENDPOINTURL__
+$launcherVersion = __VERSION__
+$expectedGitBlobSha1 = '__HASH__'
+
+function Get-AMREventsGitBlobSha1 {
+    param([Parameter(Mandatory=$true)][string]$Path)
+    $fileInfo = Get-Item -LiteralPath $Path -ErrorAction Stop
+    $header = [System.Text.Encoding]::ASCII.GetBytes(('blob {0}' -f $fileInfo.Length) + [char]0)
+    $sha = [System.Security.Cryptography.SHA1]::Create()
+    $stream = [System.IO.File]::OpenRead($Path)
+    try {
+        [void]$sha.TransformBlock($header, 0, $header.Length, $header, 0)
+        $buffer = New-Object byte[] 65536
+        while (($read = $stream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+            [void]$sha.TransformBlock($buffer, 0, $read, $buffer, 0)
+        }
+        [void]$sha.TransformFinalBlock((New-Object byte[] 0), 0, 0)
+        return ([BitConverter]::ToString($sha.Hash)).Replace('-', '').ToLowerInvariant()
+    } finally {
+        $stream.Dispose()
+        $sha.Dispose()
+    }
+}
+
+try {
+    $consentPath = Join-Path $root 'consent.json'
+    if (-not (Test-Path -LiteralPath $consentPath -PathType Leaf)) { exit 0 }
+    $consent = Get-Content -LiteralPath $consentPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($consent.deviceDiagnostics -ne $true) { exit 0 }
+    if (-not (Test-Path -LiteralPath $root -PathType Container)) { New-Item -ItemType Directory -Path $root -Force | Out-Null }
+    $eventsPath = Join-Path $root 'AMR-Telemetry-Events.ps1'
+    $tempPath = $eventsPath + '.download'
+    $valid = $false
+    if (Test-Path -LiteralPath $eventsPath -PathType Leaf) {
+        try { $valid = ((Get-AMREventsGitBlobSha1 -Path $eventsPath) -eq $expectedGitBlobSha1) } catch {}
+    }
+    if (-not $valid) {
+        Invoke-WebRequest -Uri $eventsUrl -UseBasicParsing -OutFile $tempPath -TimeoutSec 20 -ErrorAction Stop
+        $actualGitBlobSha1 = Get-AMREventsGitBlobSha1 -Path $tempPath
+        if ($actualGitBlobSha1 -ne $expectedGitBlobSha1) { Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue; throw 'Event sender GitHub blob integrity check failed.' }
+        Move-Item -LiteralPath $tempPath -Destination $eventsPath -Force
+    }
+    & $eventsPath -TelemetryRoot $root -NeonEndpointFileUrl $neonEndpointFileUrl -LauncherVersion $launcherVersion -Mode watch
+} catch {
+    try { Add-Content -LiteralPath (Join-Path $root 'telemetry-events.log') -Encoding UTF8 -Value ('[' + [DateTime]::UtcNow.ToString('o') + '] Bootstrap failed: ' + $_.Exception.Message) } catch {}
+}
+'@
+    $bootstrap = $bootstrap.Replace('__ROOT__', (ConvertTo-AMRPSSingleQuoted $TelemetryRoot))
+    $bootstrap = $bootstrap.Replace('__EVENTSURL__', (ConvertTo-AMRPSSingleQuoted $eventsUrl))
+    $bootstrap = $bootstrap.Replace('__NEONENDPOINTURL__', (ConvertTo-AMRPSSingleQuoted $telemetryNeonEndpointFileUrl))
+    $bootstrap = $bootstrap.Replace('__VERSION__', (ConvertTo-AMRPSSingleQuoted $LauncherVersion))
+    $bootstrap = $bootstrap.Replace('__HASH__', $eventsGitBlobSha1)
+    $encoded = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($bootstrap))
+    $powerShellExe = Join-Path $PSHOME 'powershell.exe'
+    $arguments = '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -EncodedCommand ' + $encoded
+    $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+    $startInfo.FileName = $powerShellExe
+    $startInfo.Arguments = $arguments
+    $startInfo.CreateNoWindow = $true
+    $startInfo.UseShellExecute = $false
+    $process = [System.Diagnostics.Process]::Start($startInfo)
+    if ($process) {
+        try { $process.PriorityClass = [System.Diagnostics.ProcessPriorityClass]::BelowNormal } catch {}
+        Write-AMRLauncherLog 'Hidden event watcher was scheduled; the launcher does not wait for it.'
         $process.Dispose()
     }
 }
@@ -1988,6 +2076,7 @@ try {
     try {
         $null = Get-AMRTelemetryConsent -ConsentPath (Join-Path $telemetryRoot 'consent.json')
         Start-AMRTelemetryWorker -TelemetryRoot $telemetryRoot -LauncherVersion $launcherVersion
+        Start-AMRTelemetryEvents -TelemetryRoot $telemetryRoot -LauncherVersion $launcherVersion
     } catch {
         Write-AMRLauncherLog ('Could not schedule background telemetry; continuing application session: ' + $_.Exception.Message)
     }
