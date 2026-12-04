@@ -153,6 +153,120 @@ function Get-AMRValidatedTelemetryEndpoint {
     return $uri.AbsoluteUri.TrimEnd('/')
 }
 
+
+function Convert-AMRServerText {
+    param($Value, [int]$MaxLength = 180)
+    if ($null -eq $Value) { return $null }
+    $text = ([string]$Value) -replace '[\x00-\x1f\x7f]', ' '
+    return $text.Trim().Substring(0, [Math]::Min($text.Trim().Length, $MaxLength))
+}
+
+function Get-AMRServerDeviceProfile {
+    param($Device)
+
+    $os = $null
+    if ($null -ne $Device.os) {
+        $os = [ordered]@{
+            caption = Convert-AMRServerText $Device.os.caption 120
+            version = Convert-AMRServerText $Device.os.version 40
+            build = Convert-AMRServerText $Device.os.build 40
+            architecture = Convert-AMRServerText $Device.os.architecture 40
+        }
+    }
+    $cpu = @()
+    if ($null -eq $Device.cpu) { $cpu = $null }
+    else { foreach ($item in @($Device.cpu) | Select-Object -First 2) { $cpu += ,[ordered]@{ name=Convert-AMRServerText $item.name 180; manufacturer=Convert-AMRServerText $item.manufacturer 80; cores=$item.cores; logicalProcessors=$item.logicalProcessors; maxClockMHz=$item.maxClockMHz } } }
+    $gpus = @(); if ($null -eq $Device.gpus) { $gpus = $null } else { foreach ($item in @($Device.gpus) | Select-Object -First 8) { $gpus += ,[ordered]@{ name=Convert-AMRServerText $item.name 180; driverVersion=Convert-AMRServerText $item.driverVersion 80; adapterRamGB=$item.adapterRamGB; videoProcessor=Convert-AMRServerText $item.videoProcessor 120 } } }
+    $storage = @(); if ($null -eq $Device.storage) { $storage = $null } else { foreach ($item in @($Device.storage) | Select-Object -First 16) { $storage += ,[ordered]@{ model=Convert-AMRServerText $item.model 180; interface=Convert-AMRServerText $item.interface 40; mediaType=Convert-AMRServerText $item.mediaType 80; sizeGB=$item.sizeGB } } }
+    $drivers = @(); if ($null -eq $Device.drivers) { $drivers = $null } else { foreach ($item in @($Device.drivers) | Select-Object -First 100) { $drivers += ,[ordered]@{ name=Convert-AMRServerText $item.name 180; class=Convert-AMRServerText $item.class 40; provider=Convert-AMRServerText $item.provider 120; version=Convert-AMRServerText $item.version 80; date=Convert-AMRServerText $item.date 40; inf=Convert-AMRServerText $item.inf 80 } } }
+    $motherboard = $null
+    if ($null -ne $Device.motherboard) { $motherboard = [ordered]@{ manufacturer=Convert-AMRServerText $Device.motherboard.manufacturer 120; product=Convert-AMRServerText $Device.motherboard.product 180 } }
+    $bios = $null
+    if ($null -ne $Device.bios) { $bios = [ordered]@{ manufacturer=Convert-AMRServerText $Device.bios.manufacturer 120; version=Convert-AMRServerText $Device.bios.version 120; releaseDate=Convert-AMRServerText $Device.bios.releaseDate 20 } }
+
+    return [ordered]@{
+        manufacturer = Convert-AMRServerText $Device.manufacturer 120
+        model = Convert-AMRServerText $Device.model 180
+        systemType = Convert-AMRServerText $Device.systemType 80
+        computerName = Convert-AMRServerText $Device.computerName 120
+        os = $os
+        cpu = $cpu
+        ramGB = $Device.ramGB
+        gpus = $gpus
+        storage = $storage
+        motherboard = $motherboard
+        bios = $bios
+        drivers = $drivers
+    }
+}
+
+function Get-AMRJsonValue {
+    param($Value)
+    return ConvertTo-Json -InputObject $Value -Depth 20 -Compress
+}
+
+function ConvertTo-AMRObjectMap {
+    param($Value)
+    if ($Value -is [System.Collections.IDictionary]) { return ,$Value }
+    if ($null -ne $Value -and $Value -isnot [string] -and $Value -isnot [System.Array] -and $Value -is [System.Management.Automation.PSCustomObject]) {
+        $map = [ordered]@{}
+        foreach ($property in $Value.PSObject.Properties) { $map[$property.Name] = $property.Value }
+        return ,$map
+    }
+    return ,$Value
+}
+
+function Get-AMRMergePatch {
+    param($Base, $Current)
+    $Base = ConvertTo-AMRObjectMap $Base
+    $Current = ConvertTo-AMRObjectMap $Current
+    if (($null -eq $Base) -or ($null -eq $Current) -or
+        ($Base -isnot [System.Collections.IDictionary]) -or
+        ($Current -isnot [System.Collections.IDictionary])) {
+        if ((Get-AMRJsonValue $Base) -ceq (Get-AMRJsonValue $Current)) { return $null }
+        return ,$Current
+    }
+    $patch = [ordered]@{}
+    foreach ($key in $Current.Keys) {
+        if (-not $Base.Contains($key)) { $patch[$key] = $Current[$key]; continue }
+        $child = Get-AMRMergePatch $Base[$key] $Current[$key]
+        if ($null -ne $child) { $patch[$key] = $child }
+    }
+    foreach ($key in $Base.Keys) {
+        if (-not $Current.Contains($key)) { $patch[$key] = $null }
+    }
+    if ($patch.Count -eq 0) { return $null }
+    return ,$patch
+}
+
+function Save-AMRSyncBaseline {
+    param([string]$Path, [string]$InstallId, [int]$Revision, [string]$Hash, $Profile)
+    if ($Revision -lt 1 -or $Hash -notmatch '^[0-9a-fA-F]{64}$') { return }
+    $state = [ordered]@{ schemaVersion=1; installId=$InstallId; revision=$Revision; hash=$Hash.ToLowerInvariant(); profile=$Profile; savedAtUtc=[DateTime]::UtcNow.ToString('o') }
+    $temp = $Path + '.tmp'
+    [System.IO.File]::WriteAllText($temp, (ConvertTo-Json -InputObject $state -Depth 20), (New-Object System.Text.UTF8Encoding($false)))
+    Move-Item -LiteralPath $temp -Destination $Path -Force
+}
+
+function Invoke-AMRCollectRequest {
+    param([string]$Endpoint, $Payload)
+    $body = ConvertTo-Json -InputObject $Payload -Depth 20 -Compress
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($body)
+    try {
+        $data = Invoke-RestMethod -Method Post -Uri $Endpoint -Body $bytes -ContentType 'application/json; charset=utf-8' -TimeoutSec 12 -ErrorAction Stop
+        return [pscustomobject]@{ StatusCode=200; Data=$data }
+    } catch [System.Net.WebException] {
+        $webResponse = $_.Exception.Response
+        if ($null -eq $webResponse) { throw }
+        $status = [int]$webResponse.StatusCode
+        $reader = New-Object System.IO.StreamReader($webResponse.GetResponseStream())
+        try { $raw = $reader.ReadToEnd() } finally { $reader.Dispose(); $webResponse.Dispose() }
+        $data = $null
+        try { $data = $raw | ConvertFrom-Json } catch {}
+        return [pscustomobject]@{ StatusCode=$status; Data=$data }
+    }
+}
+
 function Invoke-AMRForgetRequest {
     param([string]$Endpoint, [string]$InstallId, [string]$InstallSecret, [string]$ForgetPath)
     $forgetEndpoint = $Endpoint -replace '/collect/?$', '/forget'
@@ -160,7 +274,7 @@ function Invoke-AMRForgetRequest {
     $bytes = [System.Text.Encoding]::UTF8.GetBytes($body)
     $result = Invoke-RestMethod -Method Post -Uri $forgetEndpoint -Body $bytes -ContentType 'application/json; charset=utf-8' -TimeoutSec 8 -ErrorAction Stop
     if (-not ($result -and $result.ok -eq $true)) { throw 'Server did not confirm deletion.' }
-    Remove-Item -LiteralPath (Join-Path $TelemetryRoot 'User count.json'), (Join-Path $TelemetryRoot 'pending-upload.json'), (Join-Path $TelemetryRoot 'device-id.txt'), (Join-Path $TelemetryRoot 'install-secret.txt'), $ForgetPath -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath (Join-Path $TelemetryRoot 'User count.json'), (Join-Path $TelemetryRoot 'pending-upload.json'), (Join-Path $TelemetryRoot 'device-id.txt'), (Join-Path $TelemetryRoot 'install-secret.txt'), (Join-Path $TelemetryRoot 'sync-state.json'), $ForgetPath -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath (Join-Path $TelemetryRoot 'pending-uploads') -Recurse -Force -ErrorAction SilentlyContinue
     Write-AMRTelemetryLog 'A previously queued diagnostics deletion was confirmed by the server.'
 }
@@ -177,6 +291,7 @@ try {
     $pendingPath = Join-Path $TelemetryRoot 'pending-upload.json'
     $queuePath = Join-Path $TelemetryRoot 'pending-uploads'
     $forgetPath = Join-Path $TelemetryRoot 'forget-request.json'
+    $syncStatePath = Join-Path $TelemetryRoot 'sync-state.json'
 
     if ($DisableTelemetry) {
         $oldInstallId = $null
@@ -187,7 +302,7 @@ try {
             $forgetRecord = [ordered]@{ installId = $oldInstallId; requestedAtUtc = [DateTime]::UtcNow.ToString('o') } | ConvertTo-Json
             [System.IO.File]::WriteAllText($forgetPath, $forgetRecord, (New-Object System.Text.UTF8Encoding($false)))
         }
-        Remove-Item -LiteralPath $localDataPath, $pendingPath -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $localDataPath, $pendingPath, $syncStatePath -Force -ErrorAction SilentlyContinue
         Remove-Item -LiteralPath $queuePath -Recurse -Force -ErrorAction SilentlyContinue
     }
 
@@ -302,6 +417,14 @@ try {
         $endpoint = (Invoke-WebRequest -Uri $EndpointFileUrl -UseBasicParsing -TimeoutSec 8 -ErrorAction Stop).Content.Trim()
         $endpoint = Get-AMRValidatedTelemetryEndpoint -Endpoint $endpoint
 
+        $syncState = $null
+        if (Test-Path -LiteralPath $syncStatePath -PathType Leaf) {
+            try {
+                $candidateState = Get-Content -LiteralPath $syncStatePath -Raw -Encoding UTF8 | ConvertFrom-Json
+                if ($candidateState.installId -eq $installId -and [int]$candidateState.revision -ge 1 -and [string]$candidateState.hash -match '^[0-9a-fA-F]{64}$' -and $candidateState.profile) { $syncState = $candidateState }
+            } catch { Write-AMRTelemetryLog ('Saved Delta baseline was invalid and will be rebuilt with Full Sync: ' + $_.Exception.Message) }
+        }
+
         $queuedFiles = @(Get-ChildItem -LiteralPath $queuePath -Filter '*.json' -File -ErrorAction Stop | Sort-Object LastWriteTimeUtc)
         foreach ($queuedFile in $queuedFiles) {
             try {
@@ -312,14 +435,37 @@ try {
                     continue
                 }
 
-                $queuedBytes = [System.Text.Encoding]::UTF8.GetBytes($queuedJson)
-                $response = Invoke-RestMethod -Method Post -Uri $endpoint -Body $queuedBytes -ContentType 'application/json; charset=utf-8' -TimeoutSec 12 -ErrorAction Stop
+                $currentProfile = Get-AMRServerDeviceProfile -Device $queuedRecord.device
+                $requestRecord = $queuedRecord
+                $usingDelta = $false
+                if ($syncState) {
+                    $patch = Get-AMRMergePatch -Base $syncState.profile -Current $currentProfile
+                    if ($null -eq $patch) { $patch = [ordered]@{} }
+                    $requestRecord = $queuedRecord | ConvertTo-Json -Depth 20 | ConvertFrom-Json
+                    $requestRecord | Add-Member -NotePropertyName sync -NotePropertyValue ([ordered]@{ mode='delta'; baseRevision=[int]$syncState.revision; baseHash=[string]$syncState.hash }) -Force
+                    $requestRecord | Add-Member -NotePropertyName deviceDelta -NotePropertyValue $patch -Force
+                    $usingDelta = $true
+                }
 
+                $sendResult = Invoke-AMRCollectRequest -Endpoint $endpoint -Payload $requestRecord
+                if ($usingDelta -and $sendResult.StatusCode -eq 409 -and $sendResult.Data -and $sendResult.Data.needFullSnapshot -eq $true) {
+                    Write-AMRTelemetryLog ("Delta baseline conflict; retrying launch as Full Sync: " + [string]$queuedRecord.launchId)
+                    $sendResult = Invoke-AMRCollectRequest -Endpoint $endpoint -Payload $queuedRecord
+                    $usingDelta = $false
+                }
+
+                $response = $sendResult.Data
                 if ($response -and $response.ok -eq $true -and ($response.eventRecorded -eq $true -or $response.duplicate -eq $true)) {
+                    if ($response.deviceRevision -and [string]$response.deviceHash -match '^[0-9a-fA-F]{64}$') {
+                        Save-AMRSyncBaseline -Path $syncStatePath -InstallId $installId -Revision ([int]$response.deviceRevision) -Hash ([string]$response.deviceHash) -Profile $currentProfile
+                        $syncState = [pscustomobject]@{ installId=$installId; revision=[int]$response.deviceRevision; hash=([string]$response.deviceHash).ToLowerInvariant(); profile=$currentProfile }
+                    } elseif (-not $usingDelta) {
+                        Write-AMRTelemetryLog 'Server acknowledged Full Sync but did not advertise Delta revision/hash; Delta remains disabled until the compatible Worker is active.'
+                    }
                     Remove-Item -LiteralPath $queuedFile.FullName -Force -ErrorAction SilentlyContinue
-                    Write-AMRTelemetryLog ("Launch event acknowledged: " + [string]$queuedRecord.launchId)
+                    Write-AMRTelemetryLog (("Launch event acknowledged ({0}): " -f $(if ($usingDelta) { 'Delta Sync' } else { 'Full Sync' })) + [string]$queuedRecord.launchId)
                 } else {
-                    Write-AMRTelemetryLog ("No explicit server acknowledgement; report retained: " + [string]$queuedRecord.launchId)
+                    Write-AMRTelemetryLog ("No explicit server acknowledgement (HTTP {0}); report retained: {1}" -f $sendResult.StatusCode, [string]$queuedRecord.launchId)
                 }
             } catch {
                 Write-AMRTelemetryLog ("Queued upload deferred for " + $queuedFile.Name + ': ' + $_.Exception.Message)
