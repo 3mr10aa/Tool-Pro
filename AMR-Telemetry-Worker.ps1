@@ -5,12 +5,19 @@ param(
     [Parameter(Mandatory=$true)][string]$TelemetryRoot,
     [Parameter(Mandatory=$true)][string]$LauncherVersion,
     [Parameter(Mandatory=$true)][string]$EndpointFileUrl,
+    [string]$NeonEndpointFileUrl = '',
     [switch]$DisableTelemetry
 )
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $script:WorkerLog = Join-Path $TelemetryRoot 'telemetry-worker.log'
+# The launcher already starts this process at BelowNormal priority; set it here too so the sender stays
+# in the background even if it is ever started another way. Failure to set it is ignored.
+try { [System.Diagnostics.Process]::GetCurrentProcess().PriorityClass = [System.Diagnostics.ProcessPriorityClass]::BelowNormal } catch {}
+# Pinned hosts. Each endpoint file may only point at its own pinned HTTPS /collect URL.
+$script:D1Host = 'amr-toolpro-telemetry.3mr10aa.workers.dev'
+$script:NeonHost = 'amr-toolpro-telemetry-neon.3mr10aa.workers.dev'
 $mutex = $null
 $hasMutex = $false
 
@@ -134,14 +141,14 @@ function Get-AMRInstallSecret {
 }
 
 function Get-AMRValidatedTelemetryEndpoint {
-    param([string]$Endpoint)
+    param([string]$Endpoint, [Parameter(Mandatory=$true)][string]$AllowedHost)
 
     $uri = $null
     if (-not [Uri]::TryCreate($Endpoint, [UriKind]::Absolute, [ref]$uri)) {
         throw 'Telemetry endpoint is not a valid absolute URI.'
     }
     if ($uri.Scheme -ine 'https' -or
-        $uri.Host -ine 'amr-toolpro-telemetry.3mr10aa.workers.dev' -or
+        $uri.Host -ine $AllowedHost -or
         $uri.Port -ne 443 -or
         $uri.AbsolutePath.TrimEnd('/') -cne '/collect' -or
         -not [string]::IsNullOrEmpty($uri.UserInfo) -or
@@ -268,15 +275,118 @@ function Invoke-AMRCollectRequest {
 }
 
 function Invoke-AMRForgetRequest {
-    param([string]$Endpoint, [string]$InstallId, [string]$InstallSecret, [string]$ForgetPath)
+    # Sends the deletion request to ONE endpoint and throws unless that server confirms ok:true.
+    # Local files are removed separately, only after every configured endpoint confirmed.
+    param([string]$Endpoint, [string]$InstallId, [string]$InstallSecret)
     $forgetEndpoint = $Endpoint -replace '/collect/?$', '/forget'
     $body = [ordered]@{ installId = $InstallId; installSecret = $InstallSecret } | ConvertTo-Json -Compress
     $bytes = [System.Text.Encoding]::UTF8.GetBytes($body)
     $result = Invoke-RestMethod -Method Post -Uri $forgetEndpoint -Body $bytes -ContentType 'application/json; charset=utf-8' -TimeoutSec 8 -ErrorAction Stop
     if (-not ($result -and $result.ok -eq $true)) { throw 'Server did not confirm deletion.' }
-    Remove-Item -LiteralPath (Join-Path $TelemetryRoot 'User count.json'), (Join-Path $TelemetryRoot 'pending-upload.json'), (Join-Path $TelemetryRoot 'device-id.txt'), (Join-Path $TelemetryRoot 'install-secret.txt'), (Join-Path $TelemetryRoot 'sync-state.json'), $ForgetPath -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath (Join-Path $TelemetryRoot 'pending-uploads') -Recurse -Force -ErrorAction SilentlyContinue
-    Write-AMRTelemetryLog 'A previously queued diagnostics deletion was confirmed by the server.'
+}
+
+function Remove-AMRLocalTelemetryState {
+    param([string]$ForgetPath)
+    Remove-Item -LiteralPath (Join-Path $TelemetryRoot 'User count.json'), (Join-Path $TelemetryRoot 'pending-upload.json'), (Join-Path $TelemetryRoot 'device-id.txt'), (Join-Path $TelemetryRoot 'install-secret.txt'), (Join-Path $TelemetryRoot 'sync-state.json'), (Join-Path $TelemetryRoot 'sync-state-neon.json'), $ForgetPath -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath (Join-Path $TelemetryRoot 'pending-uploads'), (Join-Path $TelemetryRoot 'pending-uploads-neon') -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+function Get-AMRTelemetryTargets {
+    # One entry per receiving endpoint. D1 is always present; Neon only when the launcher passed its endpoint file.
+    $targets = @([pscustomobject]@{ Name='D1'; LogPrefix=''; StopOnTransportError=$false; FileUrl=$EndpointFileUrl; AllowedHost=$script:D1Host; QueuePath=(Join-Path $TelemetryRoot 'pending-uploads'); SyncStatePath=(Join-Path $TelemetryRoot 'sync-state.json'); ForgetFlag='d1Done' })
+    if (-not [string]::IsNullOrWhiteSpace($NeonEndpointFileUrl)) {
+        $targets += [pscustomobject]@{ Name='Neon'; LogPrefix='[Neon] '; StopOnTransportError=$true; FileUrl=$NeonEndpointFileUrl; AllowedHost=$script:NeonHost; QueuePath=(Join-Path $TelemetryRoot 'pending-uploads-neon'); SyncStatePath=(Join-Path $TelemetryRoot 'sync-state-neon.json'); ForgetFlag='neonDone' }
+    }
+    return $targets
+}
+
+function Save-AMRForgetProgress {
+    param([string]$ForgetPath, $Forget, [string]$Flag)
+    $Forget | Add-Member -NotePropertyName $Flag -NotePropertyValue $true -Force
+    $temp = $ForgetPath + '.tmp'
+    [System.IO.File]::WriteAllText($temp, ($Forget | ConvertTo-Json -Depth 4), (New-Object System.Text.UTF8Encoding($false)))
+    Move-Item -LiteralPath $temp -Destination $ForgetPath -Force
+}
+
+function Invoke-AMRGuardedCollect {
+    param([string]$Endpoint, $Payload)
+    try { return Invoke-AMRCollectRequest -Endpoint $Endpoint -Payload $Payload }
+    catch { $script:AMRTransportFailure = $true; throw }
+}
+
+function Send-AMRQueuedUploads {
+    # Uploads one endpoint's queue with that endpoint's own Delta baseline. Never throws:
+    # a failure here must not stop the other endpoint.
+    param($Target, [string]$InstallId)
+    try {
+        $endpointText = (Invoke-WebRequest -Uri $Target.FileUrl -UseBasicParsing -TimeoutSec 8 -ErrorAction Stop).Content.Trim()
+        $endpoint = Get-AMRValidatedTelemetryEndpoint -Endpoint $endpointText -AllowedHost $Target.AllowedHost
+        $queuePath = $Target.QueuePath
+        $syncStatePath = $Target.SyncStatePath
+        $lp = $Target.LogPrefix
+
+        $syncState = $null
+        if (Test-Path -LiteralPath $syncStatePath -PathType Leaf) {
+            try {
+                $candidateState = Get-Content -LiteralPath $syncStatePath -Raw -Encoding UTF8 | ConvertFrom-Json
+                if ($candidateState.installId -eq $InstallId -and [int]$candidateState.revision -ge 1 -and [string]$candidateState.hash -match '^[0-9a-fA-F]{64}$' -and $candidateState.profile) { $syncState = $candidateState }
+            } catch { Write-AMRTelemetryLog ($lp + "Saved Delta baseline was invalid and will be rebuilt with Full Sync: " + $_.Exception.Message) }
+        }
+
+        $queuedFiles = @(Get-ChildItem -LiteralPath $queuePath -Filter '*.json' -File -ErrorAction Stop | Sort-Object LastWriteTimeUtc)
+        foreach ($queuedFile in $queuedFiles) {
+            $script:AMRTransportFailure = $false
+            try {
+                $queuedJson = Get-Content -LiteralPath $queuedFile.FullName -Raw -Encoding UTF8
+                $queuedRecord = $queuedJson | ConvertFrom-Json
+                if (-not $queuedRecord.launchId) {
+                    Write-AMRTelemetryLog ($lp + "Queued report has no launchId and was retained: " + $queuedFile.Name)
+                    continue
+                }
+
+                $currentProfile = Get-AMRServerDeviceProfile -Device $queuedRecord.device
+                $requestRecord = $queuedRecord
+                $usingDelta = $false
+                if ($syncState) {
+                    $patch = Get-AMRMergePatch -Base $syncState.profile -Current $currentProfile
+                    if ($null -eq $patch) { $patch = [ordered]@{} }
+                    $requestRecord = $queuedRecord | ConvertTo-Json -Depth 20 | ConvertFrom-Json
+                    $requestRecord | Add-Member -NotePropertyName sync -NotePropertyValue ([ordered]@{ mode='delta'; baseRevision=[int]$syncState.revision; baseHash=[string]$syncState.hash }) -Force
+                    $requestRecord | Add-Member -NotePropertyName deviceDelta -NotePropertyValue $patch -Force
+                    $usingDelta = $true
+                }
+
+                $sendResult = Invoke-AMRGuardedCollect -Endpoint $endpoint -Payload $requestRecord
+                if ($usingDelta -and $sendResult.StatusCode -eq 409 -and $sendResult.Data -and $sendResult.Data.needFullSnapshot -eq $true) {
+                    Write-AMRTelemetryLog ($lp + "Delta baseline conflict; retrying launch as Full Sync: " + [string]$queuedRecord.launchId)
+                    $sendResult = Invoke-AMRGuardedCollect -Endpoint $endpoint -Payload $queuedRecord
+                    $usingDelta = $false
+                }
+
+                $response = $sendResult.Data
+                if ($response -and $response.ok -eq $true -and ($response.eventRecorded -eq $true -or $response.duplicate -eq $true)) {
+                    if ($response.deviceRevision -and [string]$response.deviceHash -match '^[0-9a-fA-F]{64}$') {
+                        Save-AMRSyncBaseline -Path $syncStatePath -InstallId $InstallId -Revision ([int]$response.deviceRevision) -Hash ([string]$response.deviceHash) -Profile $currentProfile
+                        $syncState = [pscustomobject]@{ installId=$InstallId; revision=[int]$response.deviceRevision; hash=([string]$response.deviceHash).ToLowerInvariant(); profile=$currentProfile }
+                    } elseif (-not $usingDelta) {
+                        Write-AMRTelemetryLog ($lp + "Server acknowledged Full Sync but did not advertise Delta revision/hash; Delta remains disabled until the compatible Worker is active.")
+                    }
+                    Remove-Item -LiteralPath $queuedFile.FullName -Force -ErrorAction SilentlyContinue
+                    Write-AMRTelemetryLog ((($lp + "Launch event acknowledged ({0}): ") -f $(if ($usingDelta) { 'Delta Sync' } else { 'Full Sync' })) + [string]$queuedRecord.launchId)
+                } else {
+                    Write-AMRTelemetryLog (($lp + "No explicit server acknowledgement (HTTP {0}); report retained: {1}") -f $sendResult.StatusCode, [string]$queuedRecord.launchId)
+                }
+            } catch {
+                Write-AMRTelemetryLog ($lp + "Queued upload deferred for " + $queuedFile.Name + ': ' + $_.Exception.Message)
+                # Neon only: when the network call itself failed (offline / endpoint down), the remaining
+                # queued launches would fail the same way, so stop here and retry on the next launch.
+                # Nothing is dropped. D1 keeps its original behavior of trying every queued file.
+                if ($Target.StopOnTransportError -and $script:AMRTransportFailure) { break }
+            }
+        }
+    } catch {
+        Write-AMRTelemetryLog ($Target.LogPrefix + 'Upload deferred; queued reports remain locally: ' + $_.Exception.Message)
+    }
 }
 
 try {
@@ -292,6 +402,8 @@ try {
     $queuePath = Join-Path $TelemetryRoot 'pending-uploads'
     $forgetPath = Join-Path $TelemetryRoot 'forget-request.json'
     $syncStatePath = Join-Path $TelemetryRoot 'sync-state.json'
+    $neonQueuePath = Join-Path $TelemetryRoot 'pending-uploads-neon'
+    $neonSyncStatePath = Join-Path $TelemetryRoot 'sync-state-neon.json'
 
     if ($DisableTelemetry) {
         $oldInstallId = $null
@@ -302,8 +414,8 @@ try {
             $forgetRecord = [ordered]@{ installId = $oldInstallId; requestedAtUtc = [DateTime]::UtcNow.ToString('o') } | ConvertTo-Json
             [System.IO.File]::WriteAllText($forgetPath, $forgetRecord, (New-Object System.Text.UTF8Encoding($false)))
         }
-        Remove-Item -LiteralPath $localDataPath, $pendingPath, $syncStatePath -Force -ErrorAction SilentlyContinue
-        Remove-Item -LiteralPath $queuePath -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $localDataPath, $pendingPath, $syncStatePath, $neonSyncStatePath -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $queuePath, $neonQueuePath -Recurse -Force -ErrorAction SilentlyContinue
     }
 
     $mutex = New-Object System.Threading.Mutex($false, 'Local\AMRToolPro.Telemetry.Worker')
@@ -318,9 +430,25 @@ try {
             $forgetId = [string]$forget.installId
             if ($forgetId -match '^[0-9a-fA-F-]{36}$' -and (Test-Path -LiteralPath $secretPath)) {
                 $secret = (Get-Content -LiteralPath $secretPath -Raw).Trim()
-                $endpointText = (Invoke-WebRequest -Uri $EndpointFileUrl -UseBasicParsing -TimeoutSec 8 -ErrorAction Stop).Content.Trim()
-                $validatedEndpoint = Get-AMRValidatedTelemetryEndpoint -Endpoint $endpointText
-                Invoke-AMRForgetRequest -Endpoint $validatedEndpoint -InstallId $forgetId -InstallSecret $secret -ForgetPath $forgetPath
+                # Each endpoint is asked independently and its confirmation is remembered in
+                # forget-request.json. Local data (including the secret needed for a retry) is
+                # removed only after every configured endpoint confirmed.
+                $allConfirmed = $true
+                foreach ($target in @(Get-AMRTelemetryTargets)) {
+                    if ($forget.PSObject.Properties[$target.ForgetFlag] -and $forget.($target.ForgetFlag) -eq $true) { continue }
+                    try {
+                        $endpointText = (Invoke-WebRequest -Uri $target.FileUrl -UseBasicParsing -TimeoutSec 8 -ErrorAction Stop).Content.Trim()
+                        $validatedEndpoint = Get-AMRValidatedTelemetryEndpoint -Endpoint $endpointText -AllowedHost $target.AllowedHost
+                        Invoke-AMRForgetRequest -Endpoint $validatedEndpoint -InstallId $forgetId -InstallSecret $secret
+                        Save-AMRForgetProgress -ForgetPath $forgetPath -Forget $forget -Flag $target.ForgetFlag
+                        Write-AMRTelemetryLog ($target.LogPrefix + 'A previously queued diagnostics deletion was confirmed by the server.')
+                    } catch {
+                        $allConfirmed = $false
+                        if ($target.LogPrefix) { Write-AMRTelemetryLog ($target.LogPrefix + 'Deletion not confirmed yet; it will be retried: ' + $_.Exception.Message) }
+                        else { Write-AMRTelemetryLog ('Background worker failed safely: ' + $_.Exception.Message) }
+                    }
+                }
+                if ($allConfirmed) { Remove-AMRLocalTelemetryState -ForgetPath $forgetPath }
             }
         }
         exit 0
@@ -380,6 +508,18 @@ try {
     [System.IO.File]::WriteAllText($queueTemp, $json, (New-Object System.Text.UTF8Encoding($false)))
     Move-Item -LiteralPath $queueTemp -Destination $queueFile -Force
 
+    # Second, independent queue for the Neon endpoint (same record and launchId). Its failures
+    # never touch the D1 queue. Like the D1 queue it keeps every launch until the endpoint confirms it.
+    if (-not [string]::IsNullOrWhiteSpace($NeonEndpointFileUrl)) {
+        try {
+            if (-not (Test-Path -LiteralPath $neonQueuePath -PathType Container)) { New-Item -ItemType Directory -Path $neonQueuePath -Force | Out-Null }
+            $neonQueueFile = Join-Path $neonQueuePath ($record['launchId'] + '.json')
+            $neonQueueTemp = $neonQueueFile + '.tmp'
+            [System.IO.File]::WriteAllText($neonQueueTemp, $json, (New-Object System.Text.UTF8Encoding($false)))
+            Move-Item -LiteralPath $neonQueueTemp -Destination $neonQueueFile -Force
+        } catch { Write-AMRTelemetryLog ('[Neon] Could not queue launch for the Neon endpoint: ' + $_.Exception.Message) }
+    }
+
     # Migrate any report left by the previous single-file queue.
     if (Test-Path -LiteralPath $pendingPath -PathType Leaf) {
         try {
@@ -409,67 +549,15 @@ try {
         $latestConsent = Get-Content -LiteralPath $consentPath -Raw -Encoding UTF8 | ConvertFrom-Json
         if ($latestConsent.deviceDiagnostics -ne $true) {
             Remove-Item -LiteralPath $localDataPath -Force -ErrorAction SilentlyContinue
-            Remove-Item -LiteralPath $queuePath -Recurse -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $queuePath, $neonQueuePath -Recurse -Force -ErrorAction SilentlyContinue
             Write-AMRTelemetryLog 'Consent was withdrawn during collection; queued reports were removed.'
             exit 0
         }
 
-        $endpoint = (Invoke-WebRequest -Uri $EndpointFileUrl -UseBasicParsing -TimeoutSec 8 -ErrorAction Stop).Content.Trim()
-        $endpoint = Get-AMRValidatedTelemetryEndpoint -Endpoint $endpoint
-
-        $syncState = $null
-        if (Test-Path -LiteralPath $syncStatePath -PathType Leaf) {
-            try {
-                $candidateState = Get-Content -LiteralPath $syncStatePath -Raw -Encoding UTF8 | ConvertFrom-Json
-                if ($candidateState.installId -eq $installId -and [int]$candidateState.revision -ge 1 -and [string]$candidateState.hash -match '^[0-9a-fA-F]{64}$' -and $candidateState.profile) { $syncState = $candidateState }
-            } catch { Write-AMRTelemetryLog ('Saved Delta baseline was invalid and will be rebuilt with Full Sync: ' + $_.Exception.Message) }
-        }
-
-        $queuedFiles = @(Get-ChildItem -LiteralPath $queuePath -Filter '*.json' -File -ErrorAction Stop | Sort-Object LastWriteTimeUtc)
-        foreach ($queuedFile in $queuedFiles) {
-            try {
-                $queuedJson = Get-Content -LiteralPath $queuedFile.FullName -Raw -Encoding UTF8
-                $queuedRecord = $queuedJson | ConvertFrom-Json
-                if (-not $queuedRecord.launchId) {
-                    Write-AMRTelemetryLog ("Queued report has no launchId and was retained: " + $queuedFile.Name)
-                    continue
-                }
-
-                $currentProfile = Get-AMRServerDeviceProfile -Device $queuedRecord.device
-                $requestRecord = $queuedRecord
-                $usingDelta = $false
-                if ($syncState) {
-                    $patch = Get-AMRMergePatch -Base $syncState.profile -Current $currentProfile
-                    if ($null -eq $patch) { $patch = [ordered]@{} }
-                    $requestRecord = $queuedRecord | ConvertTo-Json -Depth 20 | ConvertFrom-Json
-                    $requestRecord | Add-Member -NotePropertyName sync -NotePropertyValue ([ordered]@{ mode='delta'; baseRevision=[int]$syncState.revision; baseHash=[string]$syncState.hash }) -Force
-                    $requestRecord | Add-Member -NotePropertyName deviceDelta -NotePropertyValue $patch -Force
-                    $usingDelta = $true
-                }
-
-                $sendResult = Invoke-AMRCollectRequest -Endpoint $endpoint -Payload $requestRecord
-                if ($usingDelta -and $sendResult.StatusCode -eq 409 -and $sendResult.Data -and $sendResult.Data.needFullSnapshot -eq $true) {
-                    Write-AMRTelemetryLog ("Delta baseline conflict; retrying launch as Full Sync: " + [string]$queuedRecord.launchId)
-                    $sendResult = Invoke-AMRCollectRequest -Endpoint $endpoint -Payload $queuedRecord
-                    $usingDelta = $false
-                }
-
-                $response = $sendResult.Data
-                if ($response -and $response.ok -eq $true -and ($response.eventRecorded -eq $true -or $response.duplicate -eq $true)) {
-                    if ($response.deviceRevision -and [string]$response.deviceHash -match '^[0-9a-fA-F]{64}$') {
-                        Save-AMRSyncBaseline -Path $syncStatePath -InstallId $installId -Revision ([int]$response.deviceRevision) -Hash ([string]$response.deviceHash) -Profile $currentProfile
-                        $syncState = [pscustomobject]@{ installId=$installId; revision=[int]$response.deviceRevision; hash=([string]$response.deviceHash).ToLowerInvariant(); profile=$currentProfile }
-                    } elseif (-not $usingDelta) {
-                        Write-AMRTelemetryLog 'Server acknowledged Full Sync but did not advertise Delta revision/hash; Delta remains disabled until the compatible Worker is active.'
-                    }
-                    Remove-Item -LiteralPath $queuedFile.FullName -Force -ErrorAction SilentlyContinue
-                    Write-AMRTelemetryLog (("Launch event acknowledged ({0}): " -f $(if ($usingDelta) { 'Delta Sync' } else { 'Full Sync' })) + [string]$queuedRecord.launchId)
-                } else {
-                    Write-AMRTelemetryLog ("No explicit server acknowledgement (HTTP {0}); report retained: {1}" -f $sendResult.StatusCode, [string]$queuedRecord.launchId)
-                }
-            } catch {
-                Write-AMRTelemetryLog ("Queued upload deferred for " + $queuedFile.Name + ': ' + $_.Exception.Message)
-            }
+        # D1 first (existing behavior), then Neon. Each runs in its own try/catch with its own
+        # queue, acknowledgements and Delta baseline, so one failing never blocks the other.
+        foreach ($target in @(Get-AMRTelemetryTargets)) {
+            Send-AMRQueuedUploads -Target $target -InstallId $installId
         }
     } catch {
         Write-AMRTelemetryLog ('Upload deferred; queued reports remain locally: ' + $_.Exception.Message)

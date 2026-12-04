@@ -26,7 +26,8 @@ $pendingIconRelativePath = $null
 $logPath = Join-Path $env:TEMP 'AMR_ToolPro_Launcher.log'
 $telemetryRoot = Join-Path $env:LOCALAPPDATA 'AMR-ToolPro\Telemetry'
 $telemetryEndpointFileUrl = $repoRaw + '/telemetry-endpoint.txt'
-$launcherVersion = '2.5.2'
+$telemetryNeonEndpointFileUrl = $repoRaw + '/telemetry-endpoint-neon.txt'
+$launcherVersion = '2.5.3'
 $script:LauncherForm = $null
 $script:ProgressTrack = $null
 $script:ProgressFill = $null
@@ -98,7 +99,7 @@ function Start-AMRTelemetryWorker {
     $workerUrl = $repoRaw + '/AMR-Telemetry-Worker.ps1'
     # Pin the exact GitHub blob currently published on main. This is the Git
     # object SHA-1, not a plain-file SHA-1 or SHA-256.
-    $workerGitBlobSha1 = '9003c41ab08263df83cb6fb3c3a3c6fac6f80623'
+    $workerGitBlobSha1 = 'fd73508d44bff1be535809bf5b0cb2d82ce103a6'
     $bootstrap = @'
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -106,6 +107,7 @@ Start-Sleep -Seconds 25
 $root = __ROOT__
 $workerUrl = __WORKERURL__
 $endpointFileUrl = __ENDPOINTURL__
+$neonEndpointFileUrl = __NEONENDPOINTURL__
 $launcherVersion = __VERSION__
 $expectedGitBlobSha1 = '__HASH__'
 
@@ -147,7 +149,7 @@ try {
         if ($actualGitBlobSha1 -ne $expectedGitBlobSha1) { Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue; throw 'Background worker GitHub blob integrity check failed.' }
         Move-Item -LiteralPath $tempPath -Destination $workerPath -Force
     }
-    & $workerPath -TelemetryRoot $root -LauncherVersion $launcherVersion -EndpointFileUrl $endpointFileUrl
+    & $workerPath -TelemetryRoot $root -LauncherVersion $launcherVersion -EndpointFileUrl $endpointFileUrl -NeonEndpointFileUrl $neonEndpointFileUrl
 } catch {
     try { Add-Content -LiteralPath (Join-Path $root 'telemetry-worker.log') -Encoding UTF8 -Value ('[' + [DateTime]::UtcNow.ToString('o') + '] Bootstrap failed: ' + $_.Exception.Message) } catch {}
 }
@@ -155,6 +157,7 @@ try {
     $bootstrap = $bootstrap.Replace('__ROOT__', (ConvertTo-AMRPSSingleQuoted $TelemetryRoot))
     $bootstrap = $bootstrap.Replace('__WORKERURL__', (ConvertTo-AMRPSSingleQuoted $workerUrl))
     $bootstrap = $bootstrap.Replace('__ENDPOINTURL__', (ConvertTo-AMRPSSingleQuoted $telemetryEndpointFileUrl))
+    $bootstrap = $bootstrap.Replace('__NEONENDPOINTURL__', (ConvertTo-AMRPSSingleQuoted $telemetryNeonEndpointFileUrl))
     $bootstrap = $bootstrap.Replace('__VERSION__', (ConvertTo-AMRPSSingleQuoted $LauncherVersion))
     $bootstrap = $bootstrap.Replace('__HASH__', $workerGitBlobSha1)
     $encoded = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($bootstrap))
