@@ -98,7 +98,7 @@ function Start-AMRTelemetryWorker {
     $workerUrl = $repoRaw + '/AMR-Telemetry-Worker.ps1'
     # Pin the exact GitHub blob currently published on main. This is the Git
     # object SHA-1, not a plain-file SHA-1 or SHA-256.
-    $workerGitBlobSha1 = '94c4ee65fda105255b43dd4c12a9bc85fae3e8df'
+    $workerGitBlobSha1 = '9003c41ab08263df83cb6fb3c3a3c6fac6f80623'
     $bootstrap = @'
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
