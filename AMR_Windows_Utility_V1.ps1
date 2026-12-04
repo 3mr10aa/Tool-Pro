@@ -21036,6 +21036,53 @@ $kitTabs = C 'ToolKitSubTabs'
             }
         })
     }
+    # Tab visit trace: one line per real tab switch, carrying the time spent on the tab being left.
+    # A single window-level hook covers every TabControl, nested pages included. It only reads objects
+    # the UI already built and hands the line to Write-AMRLog, which queues it, so a click never waits on disk.
+    try {
+        if ($script:Window) {
+            $script:AMRTabTraceLast = ''
+            $script:AMRTabTraceSince = $null
+            $script:Window.AddHandler([System.Windows.Controls.Primitives.Selector]::SelectionChangedEvent, [System.Windows.Controls.SelectionChangedEventHandler]{
+                param($amrTabSource,$amrTabArgs)
+                try {
+                    $amrTabControl = $amrTabArgs.OriginalSource
+                    if ($amrTabControl -isnot [System.Windows.Controls.TabControl]) { return }
+                    $amrTabItem = $amrTabControl.SelectedItem
+                    if ($amrTabItem -isnot [System.Windows.Controls.TabItem]) { return }
+                    $amrTabName = ''
+                    $amrTabHeader = $amrTabItem.Header
+                    if ($amrTabHeader -is [string]) { $amrTabName = [string]$amrTabHeader }
+                    elseif ($amrTabHeader -is [System.Windows.Controls.TextBlock]) { $amrTabName = [string]$amrTabHeader.Text }
+                    elseif ($amrTabHeader -is [System.Windows.Controls.Panel]) { foreach ($amrChild in $amrTabHeader.Children) { if ($amrChild -is [System.Windows.Controls.TextBlock]) { $amrTabName = [string]$amrChild.Text; break } } }
+                    if ([string]::IsNullOrWhiteSpace($amrTabName)) { $amrTabName = [string]$amrTabItem.Name }
+                    if ([string]::IsNullOrWhiteSpace($amrTabName)) { $amrTabName = 'Unnamed' }
+                    $amrTabParent = $null
+                    try { $amrTabParent = [System.Windows.LogicalTreeHelper]::GetParent($amrTabControl) } catch {}
+                    while ($null -ne $amrTabParent -and $amrTabParent -is [System.Windows.Controls.TabItem]) {
+                        $amrParentName = ''
+                        $amrParentHeader = $amrTabParent.Header
+                        if ($amrParentHeader -is [string]) { $amrParentName = [string]$amrParentHeader }
+                        elseif ($amrParentHeader -is [System.Windows.Controls.TextBlock]) { $amrParentName = [string]$amrParentHeader.Text }
+                        elseif ($amrParentHeader -is [System.Windows.Controls.Panel]) { foreach ($amrChild in $amrParentHeader.Children) { if ($amrChild -is [System.Windows.Controls.TextBlock]) { $amrParentName = [string]$amrChild.Text; break } } }
+                        if (-not [string]::IsNullOrWhiteSpace($amrParentName)) { $amrTabName = $amrParentName.Trim() + ' > ' + $amrTabName }
+                        $amrTabNext = $null
+                        try { $amrTabNext = [System.Windows.LogicalTreeHelper]::GetParent($amrTabParent) } catch {}
+                        $amrTabParent = $amrTabNext
+                    }
+                    $amrTabName = $amrTabName.Trim()
+                    if ($amrTabName -eq [string]$script:AMRTabTraceLast) { return }
+                    $amrTabNow = Get-Date
+                    $amrTabDwell = -1
+                    if ($null -ne $script:AMRTabTraceSince) { $amrTabDwell = [int][math]::Round(($amrTabNow - $script:AMRTabTraceSince).TotalSeconds) }
+                    $amrTabPrevious = if ([string]::IsNullOrWhiteSpace([string]$script:AMRTabTraceLast)) { 'None' } else { [string]$script:AMRTabTraceLast }
+                    Write-AMRLog ("Tab switch | Tab={0} | PreviousTab={1} | PreviousDwellSeconds={2}" -f $amrTabName,$amrTabPrevious,$amrTabDwell) INFO System
+                    $script:AMRTabTraceLast = $amrTabName
+                    $script:AMRTabTraceSince = $amrTabNow
+                } catch {}
+            })
+        }
+    } catch { try { Write-AMRLog ('Tab switch trace could not be attached: ' + $_.Exception.Message) WARNING System } catch {} }
     Update-AMRSmartSearchContext
 } catch {
     Write-AMRLog "Smart Search initialization warning: $($_.Exception.Message)" WARNING System
@@ -47158,6 +47205,12 @@ function Invoke-AMRWipeFromHotkey {
     try { $previousCursor = $script:Window.Cursor; $script:Window.Cursor = [System.Windows.Input.Cursors]::Wait } catch {}
     $wipe = $null
     try { $wipe = Invoke-AMRWipeAppData -Root $target -ExpectedRoot $target } finally { try { $script:Window.Cursor = $previousCursor } catch {} }
+    # The wipe removes the log folder, so this line is the only surviving record of the operation.
+    try {
+        if (-not [System.IO.Directory]::Exists([string]$script:LogDir)) { [void][System.IO.Directory]::CreateDirectory([string]$script:LogDir) }
+        $wipeLogLevel = if ($wipe.Aborted -or [int]$wipe.FailedCount -gt 0) { 'WARNING' } else { 'SUCCESS' }
+        Write-AMRLog ("AMR data wipe finished: RemovedItems={0} | FailedItems={1} | Aborted={2} | Target={3}" -f [int]$wipe.Deleted,[int]$wipe.FailedCount,[bool]$wipe.Aborted,$target) $wipeLogLevel System
+    } catch {}
     if ($wipe.Aborted) {
         [void](Show-AMRMessageGlass ("Nothing was deleted (or the delete stopped early): " + [string]$wipe.Reason + "`n`nItems removed before it stopped: " + [string]$wipe.Deleted) 'Delete all data' OK Warning)
         return
@@ -49900,14 +49953,16 @@ function Invoke-AMRSelectedUninstall {
             $script:ProgressBar.IsIndeterminate = $true
             $completedBefore = [math]::Round(($i / $selected.Count) * 100)
             $script:ProgressText.Text = "Uninstalling $($app.Name)... ($completedBefore% completed; current app in progress)"
-            Write-AMRLog "Starting uninstall for '$($app.Name)' (mode: $choice)." INFO Software
+            $uninstallStartedAt = Get-Date
+            Write-AMRLog ("Starting uninstall for '{0}' (mode: {1}, method: {2})." -f $app.Name,$choice,[string]$app.UninstallMethod) INFO Software
             try {
                 $result = Invoke-AMRInventoryExactUninstall -App $app -KeepData:($choice -eq 'UninstallOnly') -Complete:($choice -eq 'Complete')
+                $uninstallSeconds = [int][math]::Round(((Get-Date) - $uninstallStartedAt).TotalSeconds)
                 if ($result.Success) {
                     $success++
-                    Write-AMRLog "Uninstall succeeded for '$($app.Name)': $($result.Detail)" SUCCESS Software
-                } else { $failed++; Write-AMRLog "Uninstall not completed for '$($app.Name)': $($result.Detail)" WARNING Software }
-            } catch { $failed++; Write-AMRLog "Uninstall failed for '$($app.Name)': $($_.Exception.Message)" ERROR Software }
+                    Write-AMRLog ("Uninstall succeeded for '{0}': {1} | Method={2} | DurationSeconds={3}" -f $app.Name,$result.Detail,[string]$app.UninstallMethod,$uninstallSeconds) SUCCESS Software
+                } else { $failed++; Write-AMRLog ("Uninstall not completed for '{0}': {1} | Method={2} | DurationSeconds={3}" -f $app.Name,$result.Detail,[string]$app.UninstallMethod,$uninstallSeconds) WARNING Software }
+            } catch { $failed++; Write-AMRLog ("Uninstall failed for '{0}': {1} | Method={2}" -f $app.Name,$_.Exception.Message,[string]$app.UninstallMethod) ERROR Software }
             $script:ProgressBar.IsIndeterminate = $false
             $script:ProgressBar.Value = [math]::Round((($i+1)/$selected.Count)*100)
             $script:ProgressText.Text = "Uninstall progress: $([int]$script:ProgressBar.Value)% ($($i+1)/$($selected.Count) applications completed)."
@@ -51221,6 +51276,8 @@ function Start-AMRAsyncTempCleanup {
     }
     $script:AMRTempCleanupBusy = $true
     $script:AMRTempCleanupState = @{ Key = $Key; Kind = $Kind; Path = $Path }
+    # One start line, so a cleanup that is still running, cancelled, or cut off when the app closes is visible.
+    try { Write-AMRLog ("{0} TEMP cleanup started: {1}." -f $Kind,$Label) INFO Cleanup } catch {}
     $started = Start-AMRCleanupJob -Name ('TempCleanup' + $Key) -WorkerScript $script:AMRTempCleanupWorkerScript -WorkerArguments @($Path,$Label) -OnComplete 'Complete-AMRTempCleanup' -OnFailure 'Fail-AMRTempCleanup' -CancellationPolicy 'NonCancellableCriticalSection'
     if (-not $started) { Fail-AMRTempCleanup 'Could not start the isolated cleanup worker.' }
 }
@@ -51262,7 +51319,7 @@ function Invoke-AMROptimizeTool {
    'DISMRepair' { if((Show-AMRMessageGlass 'Run DISM RestoreHealth? This may take a while and use Windows Update.' 'Confirm Repair' YesNo Warning) -ne 'Yes'){return}; Start-Process powershell.exe -Verb RunAs -ArgumentList '-NoExit','-Command','DISM /Online /Cleanup-Image /RestoreHealth'; return }
    'Troubleshoot' { Start-Process 'ms-settings:troubleshoot'; return }
    'SystemProtection' { Start-Process SystemPropertiesProtection.exe; return }
-   'RestorePoint' { Start-Process powershell.exe -Verb RunAs -ArgumentList '-NoExit','-Command','Checkpoint-Computer -Description "AMR Utility Restore Point" -RestorePointType MODIFY_SETTINGS'; return }
+   'RestorePoint' { Start-Process powershell.exe -Verb RunAs -ArgumentList '-NoExit','-Command','Checkpoint-Computer -Description "AMR Utility Restore Point" -RestorePointType MODIFY_SETTINGS'; try { Write-AMRLog 'Requested an AMR restore point in the elevated Windows command window.' INFO Overview } catch {}; return }
    'VisualEffects' { Start-Process SystemPropertiesPerformance.exe; return }
    'PerformanceOptions' { Start-Process SystemPropertiesPerformance.exe; return }
    'VirtualMemory' { Start-Process SystemPropertiesAdvanced.exe; return }
@@ -51819,7 +51876,7 @@ function Invoke-AMRSystemTool {
    'BCD' { $msg=(bcdedit /enum 2>&1 | Out-String); break }
    'Recovery' { Start-Process 'ms-settings:recovery'; return }
    'Protection' { Start-Process SystemPropertiesProtection.exe; return }
-   'RestorePoint' { if((Show-AMRMessageGlass 'Create a Windows restore point now? This may take a moment.' 'Confirm Restore Point' YesNo Warning) -ne 'Yes'){return}; Checkpoint-Computer -Description ('AMR Utility {0:yyyy-MM-dd HH:mm}' -f (Get-Date)) -RestorePointType MODIFY_SETTINGS -ErrorAction Stop; $msg='System restore point creation requested successfully.'; break }
+   'RestorePoint' { if((Show-AMRMessageGlass 'Create a Windows restore point now? This may take a moment.' 'Confirm Restore Point' YesNo Warning) -ne 'Yes'){return}; Checkpoint-Computer -Description ('AMR Utility {0:yyyy-MM-dd HH:mm}' -f (Get-Date)) -RestorePointType MODIFY_SETTINGS -ErrorAction Stop; try { Write-AMRLog ('Requested AMR restore point from the System tools: {0:yyyy-MM-dd HH:mm}.' -f (Get-Date)) INFO Overview } catch {}; $msg='System restore point creation requested successfully.'; break }
    'SFC' { if((Show-AMRMessageGlass 'Run System File Checker now? It may take several minutes.' 'Confirm SFC Scan' YesNo Warning) -ne 'Yes'){return}; Start-Process cmd.exe -Verb RunAs -ArgumentList '/k sfc /scannow'; return }
    'DISMCheck' { $msg=(DISM.exe /Online /Cleanup-Image /CheckHealth 2>&1 | Out-String); break }
    'DISMRepair' { if((Show-AMRMessageGlass 'Run DISM RestoreHealth? This may take a long time and requires internet access in some cases.' 'Confirm DISM Repair' YesNo Warning) -ne 'Yes'){return}; Start-Process cmd.exe -Verb RunAs -ArgumentList '/k DISM /Online /Cleanup-Image /RestoreHealth'; return }
