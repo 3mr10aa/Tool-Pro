@@ -42014,20 +42014,34 @@ function Get-AMRProfessionalCandidateComparison {
 # A4: shared pieces for the Candidate and Source manager windows (visual only).
 # Row template: deep blue glass hover that fades in and out over 220 ms with a thin gold edge; selection stays solid deep blue.
 function New-AMRGlassListRowStyle {
+    # Colours resolve once, when the dialog opens, from the active theme. Dark keeps the exact literals
+    # this style has always used. Light takes the palette's light values: ink text instead of near-white,
+    # a pale hover wash with an accent edge instead of a royal-blue gradient, and an accent-tinted
+    # selected row with ink text instead of white on saturated blue.
+    $light = ([string]$script:AMRDeckTheme -eq 'Light')
+    if ($light) {
+        $rowFg = '#FF0B1522'; $rowLine = '#220B1522'
+        $hoverEdge = '#CC3F7CAE'; $hoverG1 = '#E6EAF1F9'; $hoverG2 = '#CCEAF1F9'
+        $selBg = '#263F7CAE'; $selFg = '#FF0B1522'
+    } else {
+        $rowFg = '#FFE2EAF3'; $rowLine = '#22E9D8B5'
+        $hoverEdge = '#CCE9D8B5'; $hoverG1 = '#802350B8'; $hoverG2 = '#40163A8A'
+        $selBg = '#A02350B8'; $selFg = '#FFFFFFFF'
+    }
     $rowXaml = @"
 <Style xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" TargetType="{x:Type ListViewItem}">
   <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
-  <Setter Property="Foreground" Value="#FFE2EAF3"/>
+  <Setter Property="Foreground" Value="$rowFg"/>
   <Setter Property="Background" Value="#00000000"/>
   <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
   <Setter Property="Template">
     <Setter.Value>
       <ControlTemplate TargetType="{x:Type ListViewItem}">
         <Grid SnapsToDevicePixels="True">
-          <Border x:Name="RowBd" Background="{TemplateBinding Background}" BorderBrush="#22E9D8B5" BorderThickness="0,0,0,1"/>
-          <Border x:Name="HoverOv" Opacity="0" IsHitTestVisible="False" BorderBrush="#CCE9D8B5" BorderThickness="3,0,0,0">
+          <Border x:Name="RowBd" Background="{TemplateBinding Background}" BorderBrush="$rowLine" BorderThickness="0,0,0,1"/>
+          <Border x:Name="HoverOv" Opacity="0" IsHitTestVisible="False" BorderBrush="$hoverEdge" BorderThickness="3,0,0,0">
             <Border.Background>
-              <LinearGradientBrush StartPoint="0,0" EndPoint="1,0"><GradientStop Color="#802350B8" Offset="0"/><GradientStop Color="#40163A8A" Offset="1"/></LinearGradientBrush>
+              <LinearGradientBrush StartPoint="0,0" EndPoint="1,0"><GradientStop Color="$hoverG1" Offset="0"/><GradientStop Color="$hoverG2" Offset="1"/></LinearGradientBrush>
             </Border.Background>
           </Border>
           <GridViewRowPresenter Margin="7,7,7,7" Content="{TemplateBinding Content}" Columns="{TemplateBinding GridView.ColumnCollection}" VerticalAlignment="Center"/>
@@ -42037,7 +42051,7 @@ function New-AMRGlassListRowStyle {
             <Trigger.EnterActions><BeginStoryboard><Storyboard><DoubleAnimation Storyboard.TargetName="HoverOv" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.22"/></Storyboard></BeginStoryboard></Trigger.EnterActions>
             <Trigger.ExitActions><BeginStoryboard><Storyboard><DoubleAnimation Storyboard.TargetName="HoverOv" Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.22"/></Storyboard></BeginStoryboard></Trigger.ExitActions>
           </Trigger>
-          <Trigger Property="IsSelected" Value="True"><Setter TargetName="RowBd" Property="Background" Value="#A02350B8"/><Setter Property="Foreground" Value="#FFFFFFFF"/></Trigger>
+          <Trigger Property="IsSelected" Value="True"><Setter TargetName="RowBd" Property="Background" Value="$selBg"/><Setter Property="Foreground" Value="$selFg"/></Trigger>
         </ControlTemplate.Triggers>
       </ControlTemplate>
     </Setter.Value>
@@ -42049,9 +42063,17 @@ function New-AMRGlassListRowStyle {
 
 # Column header: dark glass with gold text and a deep blue hover (replaces WPF's pale default header).
 function New-AMRGlassHeaderStyle {
+    # Column header: dark glass with gold text and a deep blue hover, or in light a pale card-toned strip
+    # with accent-ink text and a soft hover wash (replaces WPF's pale default header in both themes).
+    $light = ([string]$script:AMRDeckTheme -eq 'Light')
+    if ($light) {
+        $hdrFg = '#FF2F6690'; $hdrBg = '#FFF5F9FE'; $hdrLine = '#4D2F6690'; $hdrHover = '#FFEAF1F9'
+    } else {
+        $hdrFg = '#FFD8B56D'; $hdrBg = '#FF20334A'; $hdrLine = '#FF3B5068'; $hdrHover = '#FF2A4468'
+    }
     $headerXaml = @"
 <Style xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" TargetType="{x:Type GridViewColumnHeader}">
-  <Setter Property="Foreground" Value="#FFD8B56D"/>
+  <Setter Property="Foreground" Value="$hdrFg"/>
   <Setter Property="FontWeight" Value="SemiBold"/>
   <Setter Property="FontSize" Value="10.5"/>
   <Setter Property="HorizontalContentAlignment" Value="Left"/>
@@ -42060,7 +42082,7 @@ function New-AMRGlassHeaderStyle {
     <Setter.Value>
       <ControlTemplate TargetType="{x:Type GridViewColumnHeader}">
         <Grid SnapsToDevicePixels="True">
-          <Border x:Name="HeaderBd" Background="#FF20334A" BorderBrush="#FF3B5068" BorderThickness="0,0,1,1">
+          <Border x:Name="HeaderBd" Background="$hdrBg" BorderBrush="$hdrLine" BorderThickness="0,0,1,1">
             <ContentPresenter Margin="{TemplateBinding Padding}" HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}" VerticalAlignment="Center" RecognizesAccessKey="True"/>
           </Border>
           <Thumb x:Name="PART_HeaderGripper" HorizontalAlignment="Right" Width="6" Margin="0,0,-3,0" Cursor="SizeWE">
@@ -42068,7 +42090,7 @@ function New-AMRGlassHeaderStyle {
           </Thumb>
         </Grid>
         <ControlTemplate.Triggers>
-          <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="HeaderBd" Property="Background" Value="#FF2A4468"/></Trigger>
+          <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="HeaderBd" Property="Background" Value="$hdrHover"/></Trigger>
         </ControlTemplate.Triggers>
       </ControlTemplate>
     </Setter.Value>
@@ -42082,13 +42104,23 @@ function New-AMRGlassHeaderStyle {
 function New-AMRGlassCellTemplate {
     param([Parameter(Mandatory = $true)][string]$Path)
     if ($Path -notmatch '^[A-Za-z_][A-Za-z0-9_]*$') { return $null }
+    # Cell hover wash and tooltip follow the theme: dark keeps the gold wash and the dark glass tooltip,
+    # light uses an accent wash and a light tooltip with ink text.
+    $light = ([string]$script:AMRDeckTheme -eq 'Light')
+    if ($light) {
+        $cellFrom = '#003F7CAE'; $cellTo = '#263F7CAE'
+        $tipBg = '#F2FFFFFF'; $tipLine = '#663F7CAE'; $tipFg = '#FF0B1522'
+    } else {
+        $cellFrom = '#00E9D8B5'; $cellTo = '#33E9D8B5'
+        $tipBg = '#F2182638'; $tipLine = '#66E9D8B5'; $tipFg = '#FFE2EAF3'
+    }
     $cellXaml = @"
 <DataTemplate xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
   <Border x:Name="CellBd" Padding="2,2,2,2" CornerRadius="5">
-    <Border.Background><SolidColorBrush x:Name="CellBrush" Color="#00E9D8B5"/></Border.Background>
+    <Border.Background><SolidColorBrush x:Name="CellBrush" Color="$cellFrom"/></Border.Background>
     <TextBlock Text="{Binding Path=$Path}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center">
       <TextBlock.ToolTip>
-        <ToolTip Background="#F2182638" BorderBrush="#66E9D8B5" Foreground="#FFE2EAF3" Padding="9,6,9,6">
+        <ToolTip Background="$tipBg" BorderBrush="$tipLine" Foreground="$tipFg" Padding="9,6,9,6">
           <TextBlock Text="{Binding Path=PlacementTarget.Text, RelativeSource={RelativeSource AncestorType={x:Type ToolTip}}}" TextWrapping="Wrap" MaxWidth="440"/>
         </ToolTip>
       </TextBlock.ToolTip>
@@ -42096,8 +42128,8 @@ function New-AMRGlassCellTemplate {
   </Border>
   <DataTemplate.Triggers>
     <Trigger SourceName="CellBd" Property="IsMouseOver" Value="True">
-      <Trigger.EnterActions><BeginStoryboard><Storyboard><ColorAnimation Storyboard.TargetName="CellBrush" Storyboard.TargetProperty="Color" To="#33E9D8B5" Duration="0:0:0.22"/></Storyboard></BeginStoryboard></Trigger.EnterActions>
-      <Trigger.ExitActions><BeginStoryboard><Storyboard><ColorAnimation Storyboard.TargetName="CellBrush" Storyboard.TargetProperty="Color" To="#00E9D8B5" Duration="0:0:0.22"/></Storyboard></BeginStoryboard></Trigger.ExitActions>
+      <Trigger.EnterActions><BeginStoryboard><Storyboard><ColorAnimation Storyboard.TargetName="CellBrush" Storyboard.TargetProperty="Color" To="$cellTo" Duration="0:0:0.22"/></Storyboard></BeginStoryboard></Trigger.EnterActions>
+      <Trigger.ExitActions><BeginStoryboard><Storyboard><ColorAnimation Storyboard.TargetName="CellBrush" Storyboard.TargetProperty="Color" To="$cellFrom" Duration="0:0:0.22"/></Storyboard></BeginStoryboard></Trigger.ExitActions>
     </Trigger>
   </DataTemplate.Triggers>
 </DataTemplate>
