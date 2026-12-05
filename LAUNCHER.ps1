@@ -13,7 +13,8 @@ $repoRaw = 'https://raw.githubusercontent.com/3mr10aa/Tool-Pro/main'
 # cache that can lag a fresh push for minutes, and a stale copy fails the hash check, which means that
 # launch silently sends nothing. A commit-pinned URL is immutable and answered from origin, and the hash
 # check stays as the belt behind it.
-$repoRawPinned = 'https://raw.githubusercontent.com/3mr10aa/Tool-Pro/70294652b9ecbbb2bdfad624be71cb751b96a586'
+# Pin moved to the newest commit; both served scripts are byte-identical there, so the baked hashes stay.
+$repoRawPinned = 'https://raw.githubusercontent.com/3mr10aa/Tool-Pro/29c3bf20d0bac98a7caf6b32f910b674470b7d9d'
 $runtimeRoot = Join-Path $env:LOCALAPPDATA 'AMR-ToolPro\Runtime'
 $installRoot = $runtimeRoot # Legacy fallback until a verified version pointer is available.
 $installParent = Split-Path -Parent $runtimeRoot
@@ -368,7 +369,12 @@ function Set-AMRLauncherProgress {
     $script:PercentLabel.Text = ('{0}%' -f $value)
     $script:StatusLabel.Text = $Status
     $script:DetailLabel.Text = $Detail
-    if ($script:LauncherForm -and -not $script:LauncherForm.IsDisposed) { $script:LauncherForm.Invalidate($true); $script:LauncherForm.Update() }
+    # Repaint only the parts that changed. A full-window Invalidate($true) plus Update() re-rendered every
+    # transparent child in the caption strip on each progress step, and those children re-blend the surface
+    # behind them, which is the shiver in the header while the bar moves.
+    foreach ($changedControl in @($script:ProgressTrack, $script:PercentLabel, $script:StatusLabel, $script:DetailLabel)) {
+        if ($changedControl -and -not $changedControl.IsDisposed) { $changedControl.Invalidate() }
+    }
     Pump-AMRLauncherUI
 }
 
@@ -1005,7 +1011,9 @@ namespace AMR {
             if ($script:AMRCaptionPanel -and $script:AMRCaptionPanel.Visible) {
                 # The caption rule is its own solid 1px panel. It used to be painted here as well, so two
                 # renderers drew the same line and each erased the other in places.
-                $closePath = Get-AMRRoundedPath -X $script:AMRCloseButton.Left -Y $script:AMRCloseButton.Top -W $script:AMRCloseButton.Width -H $script:AMRCloseButton.Height -R 6
+                # The button's Left and Top are caption-panel coordinates and this paints into the form's
+                # surface, so the panel's 1px inset has to be added or the plate sits 1px off the button.
+                $closePath = Get-AMRRoundedPath -X ($script:AMRCloseButton.Left + $script:AMRCaptionPanel.Left) -Y ($script:AMRCloseButton.Top + $script:AMRCaptionPanel.Top) -W $script:AMRCloseButton.Width -H $script:AMRCloseButton.Height -R 6
                 try {
                     $closeBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 34, 45, 60))
                     try { $g.FillPath($closeBrush, $closePath) } finally { $closeBrush.Dispose() }
