@@ -32237,7 +32237,7 @@ function Show-AMRProfessionalCandidateManager {
 
     $dialog = New-Object System.Windows.Window
     $dialog.Title = 'Professional Candidate Manager – ' + [string]$Device.DeviceName
-    $dialog.Width = 1060; $dialog.Height = 500; $dialog.MinWidth = 900; $dialog.MinHeight = 400
+    $dialog.Width = 940; $dialog.Height = 440; $dialog.MinWidth = 820; $dialog.MinHeight = 360
     $dialog.WindowStartupLocation = 'CenterOwner'; $dialog.ResizeMode = 'CanResize'
     $dialog.Background = $(Get-AMRDeckBrush('#182638'))
     $dialog.Foreground = $(Get-AMRDeckBrush('#E2E8F0'))
@@ -32249,7 +32249,7 @@ function Show-AMRProfessionalCandidateManager {
     [System.Windows.Controls.DockPanel]::SetDock($top,'Top')
     $heading = New-Object System.Windows.Controls.TextBlock
     $stagedCatalogCount=@($catalogCandidates | Where-Object { [bool]$_.IsInstallable }).Count
-    $heading.Text = ('Multi-source comparison – {0} Windows Update + {1} Microsoft Catalog + {2} direct OEM package(s) + {3} official source lead(s); {4} Microsoft Catalog package(s) staged' -f $multiSourceSummary.WindowsUpdateCandidates,$multiSourceSummary.CatalogCandidates,$multiSourceSummary.DirectVendorPackageCandidates,$multiSourceSummary.OfficialVendorSourceLeads,$stagedCatalogCount)
+    $heading.Text = ('Comparison – {0} Windows Update + {1} Catalog + {2} OEM + {3} leads; {4} staged' -f $multiSourceSummary.WindowsUpdateCandidates,$multiSourceSummary.CatalogCandidates,$multiSourceSummary.DirectVendorPackageCandidates,$multiSourceSummary.OfficialVendorSourceLeads,$stagedCatalogCount)
     $heading.FontSize = 16; $heading.FontWeight = 'SemiBold'; $heading.Foreground = [System.Windows.Media.Brushes]::White; $heading.TextWrapping = 'Wrap'
     [void]$top.Children.Add($heading)
     $note = New-Object System.Windows.Controls.TextBlock
@@ -32502,11 +32502,11 @@ function Show-AMRProfessionalSourceManager {
         [pscustomobject]@{Name='Microsoft Windows Update';Type='Live candidate source';Url='';Role='Live Windows Update Agent candidates retained by the scan. AMR ranks exact Hardware ID matches and retains alternatives.';SearchTerms=$primaryQuery;MatchReason='Installed Windows Update Agent inventory';Priority=0},
         [pscustomobject]@{Name='Microsoft Update Catalog';Type='Live discovery adapter';Url=$catalogUrl;Role='AMR can search Catalog, acquire official payloads, verify INF applicability, OS/architecture, signature and hashes, then stage through Windows before installation.';SearchTerms=$primaryQuery;MatchReason='Hardware ID / Compatible ID query';Priority=0}
     ) + @($leads | ForEach-Object {[pscustomobject]@{Name=$_.Name;Type=$_.Mode;Url=$_.Url;Role=$_.Role;SearchTerms=$_.SearchTerms;MatchReason=$_.MatchReason;Priority=$_.Priority}})
-    $dialog=New-Object System.Windows.Window;$dialog.Title='Professional Multi-Source Manager – '+[string]$Device.DeviceName;$dialog.Width=900;$dialog.Height=560;$dialog.MinWidth=780;$dialog.MinHeight=440;$dialog.WindowStartupLocation='CenterOwner';$dialog.ResizeMode='CanResize';$dialog.Background=$(Get-AMRDeckBrush('#182638'));$dialog.Foreground=[System.Windows.Media.Brushes]::White
+    $dialog=New-Object System.Windows.Window;$dialog.Title='Professional Multi-Source Manager – '+[string]$Device.DeviceName;$dialog.Width=820;$dialog.Height=460;$dialog.MinWidth=720;$dialog.MinHeight=380;$dialog.WindowStartupLocation='CenterOwner';$dialog.ResizeMode='CanResize';$dialog.Background=$(Get-AMRDeckBrush('#182638'));$dialog.Foreground=[System.Windows.Media.Brushes]::White
     if($script:Window -and $script:Window.IsVisible){$dialog.Owner=$script:Window}
     $root=New-Object System.Windows.Controls.DockPanel;$root.Margin=[System.Windows.Thickness]::new(18)
     $top=New-Object System.Windows.Controls.StackPanel;[System.Windows.Controls.DockPanel]::SetDock($top,'Top')
-    $heading=New-Object System.Windows.Controls.TextBlock;$heading.Text=('Multi-source discovery for {0} • component: {1} • vendor: {2} • coverage: {3}' -f $Device.DeviceName,$Device.ComponentCategory,$Device.HardwareVendorName,$Device.HardwareCoverageStatus);$heading.FontSize=16;$heading.FontWeight='SemiBold';$heading.Foreground=$(Get-AMRDeckBrush('#F1F5F9'));$heading.TextWrapping='Wrap';$heading.Margin=[System.Windows.Thickness]::new(0,0,0,9);[void]$top.Children.Add($heading)
+    $heading=New-Object System.Windows.Controls.TextBlock;$heading.Text=('{0} • component {1} • vendor {2} • coverage {3}' -f $Device.DeviceName,$Device.ComponentCategory,$Device.HardwareVendorName,$Device.HardwareCoverageStatus);$heading.FontSize=16;$heading.FontWeight='SemiBold';$heading.Foreground=$(Get-AMRDeckBrush('#F1F5F9'));$heading.TextWrapping='Wrap';$heading.Margin=[System.Windows.Thickness]::new(0,0,0,9);[void]$top.Children.Add($heading)
     $identity=New-Object System.Windows.Controls.TextBlock;$identity.Text=('System identity: {0} / {1} ({2}) • motherboard: {3} {4} • IDs: {5}' -f $script:DriverOEMModelProfile.IdentityClass,$script:DriverOEMModelProfile.OEMVendor,$script:DriverOEMModelProfile.Confidence,$script:DriverOEMModelProfile.BoardVendor,$script:DriverOEMModelProfile.BoardProduct,$Device.HardwareIdSummary);$identity.TextWrapping='Wrap';$identity.FontSize=10;$identity.Foreground=$(Get-AMRDeckBrush('#C1CDDA'));$identity.Margin=[System.Windows.Thickness]::new(0,0,0,7);[void]$top.Children.Add($identity)
     $evidence=New-Object System.Windows.Controls.TextBlock;$evidence.Text=('Hardware evidence: {0} ({1}) • subsystem partner: {2} • ID families: {3} • unresolved/other IDs: {4}' -f $Device.HardwareVendorEvidence,$Device.HardwareVendorEvidenceLevel,$(if($Device.SubsystemVendorName){$Device.SubsystemVendorName}else{'not identified'}),(@($Device.HardwareIdFamilies) -join ', '),@($Device.UnresolvedHardwareIds).Count);$evidence.TextWrapping='Wrap';$evidence.FontSize=10;$evidence.Foreground=$(Get-AMRDeckBrush('#9EAFBF'));$evidence.Margin=[System.Windows.Thickness]::new(0,0,0,8);[void]$top.Children.Add($evidence)
     $warning=New-Object System.Windows.Controls.TextBlock;$warning.Text='Vendor identity confidence: PCI/USB/HD Audio IDs are strongest; ACPI IDs and subsystem partners are supporting evidence; generic PnP manufacturer strings are weaker. AMR now routes across 72 registered OEM, motherboard, silicon/controller, storage, peripheral, ODM and system-integrator brands. Mixed-brand systems are handled as separate hardware-vendor, system-OEM and motherboard sources and merged into one candidate manager. Unknown IDs remain available for exact lookup. Official portal leads are not packages; only supported catalog results enter package acquisition. Dell, HP and Lenovo bundles still require extraction and INF/CAT validation. Windows Update and Microsoft Catalog retain their existing installation pipeline.';$warning.TextWrapping='Wrap';$warning.FontSize=10;$warning.Foreground=$(Get-AMRDeckBrush('#D8BD8C'));$warning.Margin=[System.Windows.Thickness]::new(0,0,0,12);[void]$top.Children.Add($warning)
@@ -32586,6 +32586,8 @@ function Show-AMRVendorPackageResults {
     $dialog=New-Object System.Windows.Window;$dialog.Title='Direct Vendor Package Discovery – '+[string]$Device.DeviceName;$dialog.Width=1050;$dialog.Height=590;$dialog.MinWidth=820;$dialog.MinHeight=430;$dialog.WindowStartupLocation='CenterOwner';$dialog.ResizeMode='CanResize';$dialog.Background=$(Get-AMRDeckBrush $windowBg);$dialog.Foreground=$(Get-AMRDeckBrush $windowInk);if($script:Window -and $script:Window.IsVisible){$dialog.Owner=$script:Window}
     $root=New-Object System.Windows.Controls.DockPanel;$root.Margin=[System.Windows.Thickness]::new(14)
     $note=New-Object System.Windows.Controls.TextBlock;$note.Text='Multi-source vendor coverage: Dell Driver Pack Catalog, HP Client Driver Pack Catalog plus HP HPIA individual SoftPaqs, and Lenovo CDRT provide model/OS-scoped package candidates where published. HP ZBook platforms receive exact SystemID/model + Windows-release matching and prioritized HPIA platform SoftPaq discovery, including platform-listed biometric packages. HP Victus and other consumer HP models use exact HP Support Drivers product lookup when a business catalog entry is not published; no cross-model package substitution is made. MSI and GIGABYTE add exact motherboard-model metadata and official package links. Other supported OEM, motherboard, component, storage, peripheral and system-integrator vendors appear as official portal leads. Portal leads are not packages. OEM packages remain non-installable until extraction and INF/CAT validation; AMR will not execute vendor EXEs automatically.';$note.TextWrapping='Wrap';$note.Margin=[System.Windows.Thickness]::new(0,0,0,10);$note.Foreground=$(Get-AMRDeckBrush $noteInk);[System.Windows.Controls.DockPanel]::SetDock($note,'Top');[void]$root.Children.Add($note)
+    # Step E: the long note sits behind a Details toggle so the dialog stays compact. The text is unchanged.
+    try { $noteToggle=New-AMRGlassDetailsToggle -Target $note; [System.Windows.Controls.DockPanel]::SetDock($noteToggle,'Top'); $root.Children.Insert(0,$noteToggle); $note.Visibility='Collapsed' } catch { try { Write-AMRLog -Message ('Vendor results Details toggle not added: ' + $_.Exception.Message) -Level WARNING -Area Overview } catch {} }
     $grid=New-Object System.Windows.Controls.ListView;$grid.SelectionMode='Single';$grid.ItemsSource=$Candidates;$grid.Background=$(Get-AMRDeckBrush $gridBg);if($light){$grid.Foreground=$(Get-AMRDeckBrush '#FF0B1522')}else{$grid.Foreground=[System.Windows.Media.Brushes]::White}
     $view=New-Object System.Windows.Controls.GridView
     foreach($colDef in @(@('Rank',50,'ComparisonRank'),@('Vendor',75,'Source'),@('Driver / Package',250,'Title'),@('Model',150,'Model'),@('Version',80,'Version'),@('Date',90,'DriverDate'),@('OS',80,'OS'),@('Match',190,'MatchConfidence'),@('Downloaded',85,'IsDownloaded'))){$col=New-Object System.Windows.Controls.GridViewColumn;$col.Header=$colDef[0];$col.Width=[double]$colDef[1];$col.DisplayMemberBinding=[System.Windows.Data.Binding]::new([string]$colDef[2]);[void]$view.Columns.Add($col)};$grid.View=$view;[void]$root.Children.Add($grid)
@@ -32608,7 +32610,7 @@ function Show-AMRVendorPackageResults {
     $detail=New-Object System.Windows.Controls.TextBlock;$detail.TextWrapping='Wrap';$detail.Foreground=$(Get-AMRDeckBrush $detailInk);$detail.Margin=[System.Windows.Thickness]::new(0,0,0,8);[void]$bottom.Children.Add($detail)
     $buttons=New-Object System.Windows.Controls.StackPanel;$buttons.Orientation='Horizontal';$buttons.HorizontalAlignment='Right'
     $download=New-Object System.Windows.Controls.Button;$download.Content='Download & Verify Selected';$download.Width=205;$download.Height=34;$download.Margin=[System.Windows.Thickness]::new(0,0,8,0);$download.Background=$(Get-AMRDeckBrush('#2563EB'));$download.Foreground=[System.Windows.Media.Brushes]::White
-    $open=New-Object System.Windows.Controls.Button;$open.Content='Open Official Package URL';$open.Width=175;$open.Height=34;$open.Margin=[System.Windows.Thickness]::new(0,0,8,0);$open.Background=$(Get-AMRDeckBrush('#245B46'));$open.Foreground=$(Get-AMRDeckBrush('#E8FFF3'));$open.BorderBrush=$(Get-AMRDeckBrush('#55A987'));$open.BorderThickness=[System.Windows.Thickness]::new(1)
+    $open=New-Object System.Windows.Controls.Button;$open.Content='Open Official Package URL';$open.Width=205;$open.Height=34;$open.Margin=[System.Windows.Thickness]::new(0,0,8,0);$open.Background=$(Get-AMRDeckBrush('#245B46'));$open.Foreground=$(Get-AMRDeckBrush('#E8FFF3'));$open.BorderBrush=$(Get-AMRDeckBrush('#55A987'));$open.BorderThickness=[System.Windows.Thickness]::new(1)
     $close=New-Object System.Windows.Controls.Button;$close.Content='Close';$close.Width=90;$close.Height=34;$close.Background=$(Get-AMRDeckBrush('#252F3D'));$close.Foreground=$(Get-AMRDeckBrush('#E2EAF3'));$close.BorderBrush=$(Get-AMRDeckBrush('#48596D'));$close.BorderThickness=[System.Windows.Thickness]::new(1);$close.Add_Click({$dialog.Close()})
     # Step D: the three buttons take the shared dialog button style. Close is the soft red, as in the managers.
     foreach ($vprSpec in @(@($download,'Blue'),@($open,'Blue'),@($close,'Red'))) {
@@ -40149,6 +40151,23 @@ function New-AMRGlassBrush {
     return [System.Windows.Media.Brush]$converter.ConvertFromString($h)
 }
 
+function New-AMRGlassDetailsToggle {
+    # A small Details button that shows and hides a long note in place. The note's text is never touched.
+    param([Parameter(Mandatory = $true)][System.Windows.UIElement]$Target,[string]$Collapsed = 'Details',[string]$Expanded = 'Hide details')
+    $toggle = New-Object System.Windows.Controls.Button
+    $toggle.Content = $Collapsed
+    $toggle.Height = 28; $toggle.FontSize = 11
+    $toggle.Padding = New-Object System.Windows.Thickness(12,3,12,3)
+    $toggle.Margin = New-Object System.Windows.Thickness(0,0,0,6)
+    $toggle.HorizontalAlignment = 'Left'; $toggle.MinWidth = 0
+    $toggle.Cursor = [System.Windows.Input.Cursors]::Hand
+    try { $toggle.Style = New-AMRGlassButtonStyle -Role Blue } catch {}
+    $toggle.Add_Click(({
+        if ($Target.Visibility -eq 'Visible') { $Target.Visibility = 'Collapsed'; $toggle.Content = $Collapsed }
+        else { $Target.Visibility = 'Visible'; $toggle.Content = $Expanded }
+    }).GetNewClosure())
+    return $toggle
+}
 function New-AMRGlassButtonStyle {
     param([string]$Role = 'Blue',[switch]$Animated)
     $c = @{ Top='#F23A6FE0'; Bottom='#F21B3FA0'; Edge='#CC3F6FE0'; HoverTop='#FF2F63DB'; HoverBottom='#FF16379A'; PressTop='#FF1F4FB8'; PressBottom='#FF122C78'; HoverEdge='#FF5B8CF5'; Sheen='#26FFFFFF' }
@@ -42403,7 +42422,8 @@ function Set-AMRSourceManagerGlass {
         $Terms.Foreground = & $smBrush $termsInk
         $Terms.Height = 52
     }
-    # 4. The long explanation stays word for word, inside a small scroll frame.
+    # 4. The long explanation stays word for word, inside a small scroll frame, behind a Details toggle so the
+    # dialog stays compact until the text is wanted.
     [void]$Top.Children.Remove($Warning)
     $Warning.Margin = New-Object System.Windows.Thickness(0)
     $Warning.Foreground = & $smBrush $warnInk
@@ -42418,6 +42438,8 @@ function Set-AMRSourceManagerGlass {
     $warnFrame.Padding = New-Object System.Windows.Thickness(10,7,6,7)
     $warnFrame.Margin = New-Object System.Windows.Thickness(0,0,0,10)
     $warnFrame.Child = $warnScroll
+    $warnFrame.Visibility = 'Collapsed'
+    try { [void]$Top.Children.Add((New-AMRGlassDetailsToggle -Target $warnFrame)) } catch { try { Write-AMRLog -Message ('Details toggle not added: ' + $_.Exception.Message) -Level WARNING -Area Overview } catch {} }
     [void]$Top.Children.Add($warnFrame)
     # 5. Glass chrome with its own title bar.
     $chrome = New-Object System.Windows.Controls.Border
