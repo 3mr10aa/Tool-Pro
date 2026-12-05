@@ -35,6 +35,20 @@ if (-not (Get-Command git.exe -ErrorAction SilentlyContinue)) {
     throw 'Git for Windows is required. Install Git, reopen PowerShell, and run this script again.'
 }
 
+# A1Q build gate: no colour literal may reach the deck brush path without a palette entry. A release that fails this
+# is not published, so the light theme never has to guess at a colour nobody declared.
+$paletteGate = Join-Path $PSScriptRoot 'Test-PaletteDeclaration.ps1'
+if (Test-Path -LiteralPath $paletteGate) {
+    Write-Host 'Checking palette declarations...' -ForegroundColor Cyan
+    & $paletteGate
+    if ($LASTEXITCODE -ne 0) {
+        throw 'Palette declaration gate failed: the release was not published.'
+    }
+}
+else {
+    Write-Host 'WARNING: Test-PaletteDeclaration.ps1 is missing, so the palette gate did not run.' -ForegroundColor DarkYellow
+}
+
 $sourceRoot = $PSScriptRoot
 $workRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('AMR_ToolPro_Publish_' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $workRoot -Force | Out-Null

@@ -1,4 +1,4 @@
-﻿# Build 2026-12-05 02:57 EET | commit 47c7324 | drivers restyle steps A to E (light theme, Details toggle)
+﻿# Build 2026-12-05 03:40 EET | palette: 26 light roles declared, 8 doubled-hash sites fixed, 2 guards, declaration gate | built on 52afc2e
 #
 # Amr | AMR Windows Utility - Cleanup Workspace & Isolated Root Scanner V16
 # Windows 10/11 | Windows PowerShell 5.1 | WPF | Administrator
@@ -10705,12 +10705,28 @@ function Format-AMRDeckHsl {
 $script:AMRDeckBrushCache = @{}
 # A1H: hexes already reported as having no palette entry in light theme, so each is logged once.
 $script:AMRDeckUnmappedLightHexes = New-Object 'System.Collections.Generic.HashSet[string]'
+# A1Q: the same once-only bookkeeping for a value that is not a colour literal at all (the "##FFRRGGBB" class).
+$script:AMRDeckBadLiterals = New-Object 'System.Collections.Generic.HashSet[string]'
 function Get-AMRDeckBrush {
     # Theme-aware brush: in Light the literal is remapped first. Code-set colours go through here so later refreshes follow the live theme.
     # A1H: the cache is checked BEFORE the light conversion and is keyed by the original literal, so a
     # repeated literal never pays the conversion again.
     param([string]$Hex)
     $src = [string]$Hex
+    # A1Q guard: a value that starts with # but is not a colour literal never reaches the palette or the curve. It is
+    # named once in the log as malformed, so it can never masquerade as a palette miss, and a readable ink is returned
+    # for the theme because an unparseable colour must not make text invisible. Named colours ("Transparent", "Red")
+    # do not start with # and keep their old path untouched.
+    if ($src.StartsWith('#') -and $src -notmatch '^#(?:[0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})$') {
+        try {
+            if ($null -ne $script:AMRDeckBadLiterals -and $script:AMRDeckBadLiterals.Add($src)) {
+                Write-AMRLog ('Deck colour: "' + $src + '" is not a colour literal, so it was skipped and the theme ink was used.') WARNING System
+            }
+        } catch {}
+        $ink = '#FFE9F2FB'
+        if ([string]$script:AMRDeckTheme -eq 'Light') { $ink = '#FF0B1522' }
+        try { return (New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Media.ColorConverter]::ConvertFromString($ink))) } catch { return $null }
+    }
     $k = ([string]$script:AMRDeckTheme) + '|' + $src
     if ($script:AMRDeckBrushCache.ContainsKey($k)) { return $script:AMRDeckBrushCache[$k] }
     $h = $src
@@ -10894,6 +10910,9 @@ function Convert-AMRDeckGlassBrushes {
 function Convert-AMRDeckLightHex {
     # Dark to light: neutrals flip (dark becomes near-white, light ink becomes near-black), saturated accents deepen one full step (the approved light-study 600-level curve) so they keep at least 3:1 on a light surface. Alpha and hue are kept.
     param([string]$Hex)
+    # A1Q guard: anything that is not six or eight hex digits is handed back untouched, so the caller's colour parser
+    # is never fed a string it will throw on, and the log can never call a malformed value a palette miss.
+    if ([string]::IsNullOrEmpty($Hex) -or -not ([string]$Hex).StartsWith('#') -or ([string]$Hex).Length -notin @(7,9) -or ([string]$Hex).Substring(1) -notmatch '^[0-9A-Fa-f]+$') { return $Hex }
     # A1M: a literal the palette owns resolves to the palette's LIGHT value and skips the curve. A value
     # the palette already produced in this theme is final and is never curved a second time.
     try {
@@ -11970,6 +11989,42 @@ $script:AMRPaletteLight = @{
     'E0C58C' = '356E9B'
     'A8884F' = '2A5B80'
     '17212B' = 'FFFFFF'   # InkOnAccent: white glyph on the steel fill in light
+    # A1Q (Main 03:09, Amr approved: "ماشي تمام، نصلحه"). The 26 literals that had no light entry fell through to the
+    # generic curve, which cannot tell a fill from a border: every dark neutral landed on one plate (#96E7E9EB give or
+    # take a step), so a list background, a header border and the green install button all painted the same grey.
+    # Groups 1 and 2 are registered with the EXACT value the curve already produced for them, so light mode does not
+    # move on screen - the fallback simply stops being asked. Group 3 is a deliberate light-ramp value and does change
+    # what he sees. None of these keys is added to AMRPaletteDark: dark output has to stay byte-identical.
+    # Group 1: inks and label text.
+    'AFC0D3' = '252B33'   # source manager note text
+    'F1F5F9' = '0A1117'   # DeckFgK_F1F5F9 ink
+    'C1CDDA' = '24292F'   # system identity line
+    '9EAFBF' = '2A2F34'   # hardware evidence line
+    'C7D8EA' = '0F1B28'   # terms box text
+    'E8EDF4' = '0C121A'   # vendor button text
+    '69798C' = '34383D'   # muted label
+    'E7EEF7' = '09121C'   # DeckFgK_E7EEF7 ink
+    'EEF2FA' = '080E1A'   # deck ink, authored as #FFEEF2FA
+    # Group 2: the cyan family, alpha carried by the literal itself.
+    # The two cyan tab literals (#1A5EE7FF fill and #555EE7FF edge) share one key: they differ only in alpha, which the
+    # palette keeps, so one entry covers both and the 26 literals are 25 keys.
+    '5EE7FF' = '009AB5'   # tab fill at 10 percent alpha and tab edge at 33 percent alpha
+    '6EA7D8' = '245886'   # info button edge
+    # Group 3: dialog list surfaces and borders, the values the light ramp already uses.
+    '111B29' = 'F5F9FE'   # list background inside dialogs
+    '17283B' = 'FFFFFF'   # list row background
+    '20334A' = 'E4EBF4'   # list header background
+    '223B55' = 'EAF1F9'   # list row hover
+    '344B69' = 'EAF1F9'   # secondary button fill
+    '294B70' = 'DCE9F5'   # Discover button fill
+    '263F5D' = 'E4EBF4'   # info button fill
+    '245B46' = 'DDEFE5'   # green install button fill
+    '40546C' = 'C9D6E4'   # list border
+    '3B5068' = 'D2DDE9'   # header border
+    '526B86' = 'C9D6E4'   # button border
+    '34445A' = 'C9D6E4'   # vendor button border
+    '648BB5' = '9DBBD6'   # info button border
+    'C7E5FF' = '1F5C86'   # info button text
 }
 # A1M rev 2, belt and braces: the same roles keyed by their DARK values, so a path that is handed an
 # already-remapped literal still resolves to the light value instead of falling through to the old curve
@@ -11992,6 +12047,11 @@ $script:AMRPaletteLightPlateFloor = 0.48
 $script:AMRPalettePlateRoles = @{
     '020A16' = 1; '0F172A' = 1; '263646' = 1; '1B2531' = 1; '35506B' = 1
     '070D17' = 1; '0C1524' = 1; '13202F' = 1; '0E1826' = 1; '16263A' = 1
+    # A1Q: the eight A1Q literals that paint a SURFACE get the same plate treatment as every other light surface, so
+    # they stay translucent glass with the palette RGB instead of becoming opaque boxes. The six borders and the one
+    # ink are deliberately NOT here: a border or text at plate alpha washes out, so those keep their own alpha.
+    '111B29' = 1; '17283B' = 1; '20334A' = 1; '223B55' = 1
+    '344B69' = 1; '294B70' = 1; '263F5D' = 1; '245B46' = 1
 }
 $script:AMRPaletteStats = @{ Dark = 0; Brush = 0; Documents = 0 }
 # A1M rev 2: the window document as authored, before any palette remap. The light dictionary is built
@@ -12293,7 +12353,7 @@ function Convert-AMRDeckLiveBrush {
     if ($null -eq $Brush) { return $null }
     try {
         if ($Brush -is [System.Windows.Media.SolidColorBrush]) {
-            $nh = Convert-AMRDeckLightHex ('#' + $Brush.Color.ToString())
+            $nh = Convert-AMRDeckLightHex ($Brush.Color.ToString())
             $nb = New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Media.ColorConverter]::ConvertFromString($nh))
             $nb.Opacity = $Brush.Opacity
             return $nb
@@ -12303,7 +12363,7 @@ function Convert-AMRDeckLiveBrush {
             $nb.StartPoint = $Brush.StartPoint; $nb.EndPoint = $Brush.EndPoint
             $nb.MappingMode = $Brush.MappingMode; $nb.SpreadMethod = $Brush.SpreadMethod; $nb.Opacity = $Brush.Opacity
             foreach ($gs in @($Brush.GradientStops)) {
-                $gc = [System.Windows.Media.ColorConverter]::ConvertFromString((Convert-AMRDeckLightHex ('#' + $gs.Color.ToString())))
+                $gc = [System.Windows.Media.ColorConverter]::ConvertFromString((Convert-AMRDeckLightHex ($gs.Color.ToString())))
                 [void]$nb.GradientStops.Add((New-Object System.Windows.Media.GradientStop -ArgumentList @($gc, [double]$gs.Offset)))
             }
             return $nb
@@ -12313,7 +12373,7 @@ function Convert-AMRDeckLiveBrush {
             $nb.Center = $Brush.Center; $nb.GradientOrigin = $Brush.GradientOrigin; $nb.RadiusX = $Brush.RadiusX; $nb.RadiusY = $Brush.RadiusY
             $nb.MappingMode = $Brush.MappingMode; $nb.SpreadMethod = $Brush.SpreadMethod; $nb.Opacity = $Brush.Opacity
             foreach ($gs in @($Brush.GradientStops)) {
-                $gc = [System.Windows.Media.ColorConverter]::ConvertFromString((Convert-AMRDeckLightHex ('#' + $gs.Color.ToString())))
+                $gc = [System.Windows.Media.ColorConverter]::ConvertFromString((Convert-AMRDeckLightHex ($gs.Color.ToString())))
                 [void]$nb.GradientStops.Add((New-Object System.Windows.Media.GradientStop -ArgumentList @($gc, [double]$gs.Offset)))
             }
             return $nb
@@ -12366,7 +12426,7 @@ function Set-AMRDeckLiveColor {
     # have thrown the allocation away anyway. Counted, so the log says why a pass writes nothing.
     if ($cur -is [System.Windows.Media.SolidColorBrush]) {
         $sameHex = $false
-        try { $hexNow = '#' + $cur.Color.ToString(); $sameHex = ((Convert-AMRDeckLightHex $hexNow) -eq $hexNow) } catch { $sameHex = $false }
+        try { $hexNow = $cur.Color.ToString(); $sameHex = ((Convert-AMRDeckLightHex $hexNow) -eq $hexNow) } catch { $sameHex = $false }
         if ($sameHex) { try { $script:AMRDeckFlipCounters['SkipSame'] = [int]$script:AMRDeckFlipCounters['SkipSame'] + 1 } catch {}; return }
     }
     $key = [System.Runtime.CompilerServices.RuntimeHelpers]::GetHashCode($Obj).ToString('x') + ':' + $Dp.OwnerType.Name + '.' + $Dp.Name
@@ -12602,7 +12662,7 @@ function Get-AMRDeckStateTokenColor {
     $b = $null
     try { if ($null -ne $script:AMRDeckLightDict) { $b = $script:AMRDeckLightDict[$tok] } } catch {}
     if ($null -eq $b) { try { if ($null -ne $script:Window) { $b = $script:Window.TryFindResource($tok) } } catch {} }
-    if ($b -is [System.Windows.Media.SolidColorBrush]) { return ('#' + $b.Color.ToString()) }
+    if ($b -is [System.Windows.Media.SolidColorBrush]) { return ($b.Color.ToString()) }
     return $null
 }
 function Convert-AMRDeckLiveStoryboard {
@@ -12617,7 +12677,7 @@ function Convert-AMRDeckLiveStoryboard {
                     if ($null -eq $cv) { continue }
                     $bk = 'anim:' + [System.Runtime.CompilerServices.RuntimeHelpers]::GetHashCode($tl).ToString('x') + ':' + $p
                     if ($script:AMRDeckThemeBackup.ContainsKey($bk)) { continue }
-                    $hexIn = '#' + $cv.ToString()
+                    $hexIn = $cv.ToString()
                     $ncHex = $null; try { $ncHex = Get-AMRDeckStateTokenColor -Hex $hexIn } catch {}
                     if ([string]::IsNullOrEmpty([string]$ncHex)) { $ncHex = Convert-AMRDeckLightHex $hexIn }
                     $nc = [System.Windows.Media.ColorConverter]::ConvertFromString($ncHex)
@@ -12630,7 +12690,7 @@ function Convert-AMRDeckLiveStoryboard {
                     if ($null -eq $cv) { continue }
                     $bk = 'animkf:' + [System.Runtime.CompilerServices.RuntimeHelpers]::GetHashCode($kf).ToString('x')
                     if ($script:AMRDeckThemeBackup.ContainsKey($bk)) { continue }
-                    $hexIn = '#' + $cv.ToString()
+                    $hexIn = $cv.ToString()
                     $ncHex = $null; try { $ncHex = Get-AMRDeckStateTokenColor -Hex $hexIn } catch {}
                     if ([string]::IsNullOrEmpty([string]$ncHex)) { $ncHex = Convert-AMRDeckLightHex $hexIn }
                     $nc = [System.Windows.Media.ColorConverter]::ConvertFromString($ncHex)
@@ -58766,7 +58826,7 @@ function Get-AMRCleanupCheckRestoreColor {
     param($Base)
     try {
         if ([string]$script:AMRDeckTheme -eq 'Light') {
-            $nh = Convert-AMRDeckLightHex ('#' + $Base.ToString())
+            $nh = Convert-AMRDeckLightHex ($Base.ToString())
             return [System.Windows.Media.ColorConverter]::ConvertFromString($nh)
         }
     } catch {}
