@@ -1,4 +1,5 @@
-﻿#
+﻿# Build 2026-12-05 02:57 EET | commit 47c7324 | drivers restyle steps A to E (light theme, Details toggle)
+#
 # Amr | AMR Windows Utility - Cleanup Workspace & Isolated Root Scanner V16
 # Windows 10/11 | Windows PowerShell 5.1 | WPF | Administrator
 # Developer: عمرو أحمد عبد الفتاح | Phone: 01014716301 | Email: 3mr10aa@gmail.com
