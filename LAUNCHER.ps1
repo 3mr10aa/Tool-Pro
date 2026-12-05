@@ -30,7 +30,7 @@ $logPath = Join-Path $env:TEMP 'AMR_ToolPro_Launcher.log'
 $telemetryRoot = Join-Path $env:LOCALAPPDATA 'AMR-ToolPro\Telemetry'
 $telemetryEndpointFileUrl = $repoRaw + '/telemetry-endpoint.txt'
 $telemetryNeonEndpointFileUrl = $repoRaw + '/telemetry-endpoint-neon.txt'
-$launcherVersion = '2.5.4'
+$launcherVersion = '2.5.5'
 $script:LauncherForm = $null
 $script:ProgressTrack = $null
 $script:ProgressFill = $null
@@ -60,6 +60,32 @@ function Write-AMRLauncherTiming {
         Write-AMRLauncherLog ('TIMING | {0} | +{1:N0} ms' -f $Stage, $script:AMRLaunchClock.Elapsed.TotalMilliseconds)
     } catch {}
 }
+
+# Identifies exactly which launcher file ran. Version, the file it ran from, and its own git blob SHA-1,
+# so a report of "it still does X" can be settled from this one log line instead of another rebuild.
+try {
+    $ownPath = $PSCommandPath
+    if (-not $ownPath) { try { $ownPath = $MyInvocation.MyCommand.Path } catch {} }
+    $ownBlob = 'unavailable'
+    if ($ownPath -and (Test-Path -LiteralPath $ownPath -PathType Leaf)) {
+        try {
+            $ownInfo = Get-Item -LiteralPath $ownPath -ErrorAction Stop
+            $ownHeader = [System.Text.Encoding]::ASCII.GetBytes(('blob {0}' -f $ownInfo.Length) + [char]0)
+            $ownSha = [System.Security.Cryptography.SHA1]::Create()
+            $ownStream = [System.IO.File]::OpenRead($ownPath)
+            try {
+                [void]$ownSha.TransformBlock($ownHeader, 0, $ownHeader.Length, $ownHeader, 0)
+                $ownBuffer = New-Object byte[] 65536
+                while (($ownRead = $ownStream.Read($ownBuffer, 0, $ownBuffer.Length)) -gt 0) {
+                    [void]$ownSha.TransformBlock($ownBuffer, 0, $ownRead, $ownBuffer, 0)
+                }
+                [void]$ownSha.TransformFinalBlock((New-Object byte[] 0), 0, 0)
+                $ownBlob = ([BitConverter]::ToString($ownSha.Hash)).Replace('-', '').ToLowerInvariant()
+            } finally { $ownStream.Dispose(); $ownSha.Dispose() }
+        } catch {}
+    }
+    Write-AMRLauncherLog ('Launcher {0} | file {1} | git blob {2}' -f $launcherVersion, $(if ($ownPath) { $ownPath } else { '<no script file>' }), $ownBlob)
+} catch {}
 
 function Get-AMRTelemetryConsent {
     param([string]$ConsentPath)
@@ -110,7 +136,7 @@ function Start-AMRTelemetryWorker {
     $workerUrl = $repoRaw + '/AMR-Telemetry-Worker.ps1'
     # Pin the exact GitHub blob currently published on main. This is the Git
     # object SHA-1, not a plain-file SHA-1 or SHA-256.
-    $workerGitBlobSha1 = '65f8ba7e6c9558561c3421f791428364a179500f'
+    $workerGitBlobSha1 = 'a95fe3ce697fa02dbc957f9976029764e1bc96a6'
     $bootstrap = @'
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -946,20 +972,19 @@ namespace AMR {
         try {
             $g = $paintArgs.Graphics
             $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
-            $pen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(255, 44, 56, 74), 1)
-            # Inset so the 1px stroke lies fully inside the client rect, and therefore inside the rounded
-            # window region. Half a pixel outside the region is what made the border render as broken lines.
-            try { $pen.Alignment = [System.Drawing.Drawing2D.PenAlignment]::Inset } catch {}
+            # The edge is one closed painted ring, not a stroked path. The whole client rect is filled with
+            # the border colour, then the inner rounded rect (inset by the border width, radius reduced by
+            # the same amount) is filled with the surface colour. The 1px ring is then exactly the band
+            # between the two fills, so no sliver, gap or wedge can open between the paint and the window
+            # region, whatever the region does at the corners.
+            $cw = $paintSender.ClientSize.Width; $ch = $paintSender.ClientSize.Height
+            $ringBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 44, 56, 74))
+            try { $g.FillRectangle($ringBrush, 0, 0, $cw, $ch) } finally { $ringBrush.Dispose() }
+            $innerPath = Get-AMRRoundedPath -X 1 -Y 1 -W ($cw - 2) -H ($ch - 2) -R 11
             try {
-                $gp = New-Object System.Drawing.Drawing2D.GraphicsPath
-                $rw = $paintSender.ClientSize.Width - 1; $rh = $paintSender.ClientSize.Height - 1
-                $d = 24
-                $gp.AddArc(0, 0, $d, $d, 180, 90); $gp.AddArc($rw - $d, 0, $d, $d, 270, 90)
-                $gp.AddArc($rw - $d, $rh - $d, $d, $d, 0, 90); $gp.AddArc(0, $rh - $d, $d, $d, 90, 90)
-                $gp.CloseFigure()
-                $g.DrawPath($pen, $gp)
-                $gp.Dispose()
-            } finally { $pen.Dispose() }
+                $surfaceBrush = New-Object System.Drawing.SolidBrush($script:AMRSurfaceColor)
+                try { $g.FillPath($surfaceBrush, $innerPath) } finally { $surfaceBrush.Dispose() }
+            } finally { $innerPath.Dispose() }
             # The progress track and fill are real panels that paint themselves inside their own rounded
             # regions. They used to be transparent panels drawn from this handler, so a width change
             # repainted only the panel and left the previous segment behind as a bright line.

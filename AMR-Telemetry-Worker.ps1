@@ -247,6 +247,7 @@ function Get-AMRServerDeviceProfile {
         model = Convert-AMRServerText $Device.model 180
         systemType = Convert-AMRServerText $Device.systemType 80
         computerName = Convert-AMRServerText $Device.computerName 120
+        userName = Convert-AMRServerText $Device.userName 120
         os = $os
         cpu = $cpu
         ramGB = $Device.ramGB
