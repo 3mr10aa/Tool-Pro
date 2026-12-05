@@ -42254,7 +42254,55 @@ function Set-AMRSourceManagerGlass {
     )
     $tierA = $true
     try { if (([int]([System.Windows.Media.RenderCapability]::Tier -shr 16)) -lt 2) { $tierA = $false } } catch {}
-    $edgeGold = New-AMRGlassBrush '#66E9D8B5'
+    # Step C: the dialog's text and notes resolve from the active theme when it opens. Dark keeps the exact
+    # literals this dialog has always used. Light takes the app's light values: accent ink for the headings,
+    # secondary ink for the long explanation, a white field for the list and the terms box, and the same red
+    # the light buttons use for the close hover. Brushes are built from these literals with the converter
+    # New-AMRGlassBrush uses, so the dark brushes are identical to before and the light ones keep their exact
+    # values instead of being walked through the generic dark-to-light curve.
+    $light = ([string]$script:AMRDeckTheme -eq 'Light')
+    if ($light) {
+        $edgeHex = '#4D2F6690'
+        $gridBg = '#E6FFFFFF'
+        $headingInk = '#FF2F6690'
+        $termsBg = '#FFF5F9FE'
+        $termsInk = '#FF0B1522'
+        $warnInk = '#FF4E5F74'
+        $warnEdge = '#4D2F6690'
+        $warnFill = '#1F2F6690'
+        $titleInk = '#FF2F6690'
+        $closeInk = '#FF4E5F74'
+        $closeGlyphInk = '#FF4E5F74'
+        $closeHoverFace = '#1FE5646B'
+        $closeHoverEdge = '#99DC2626'
+        $closeHoverGlyph = '#FFA81616'
+        $closePressFace = '#33A81616'
+        $chromeFill = '#FFECF1F7'
+        $chromeEdge = '#882F6690'
+        $dialogFill = '#FFE4EBF4'
+    } else {
+        $edgeHex = '#66E9D8B5'
+        $gridBg = '#3314202E'
+        $headingInk = '#E9D8B5'
+        $termsBg = '#4010182A'
+        $termsInk = '#D5E1EE'
+        $warnInk = '#E3CB9B'
+        $warnEdge = '#55D8B56D'
+        $warnFill = '#2AD8B56D'
+        $titleInk = '#E9D8B5'
+        $closeInk = '#CBD5E1'
+        $closeGlyphInk = '#FFCBD5E1'
+        $closeHoverFace = '#55E5646B'
+        $closeHoverEdge = '#99E5646B'
+        $closeHoverGlyph = '#FFFFD9DC'
+        $closePressFace = '#88B52A38'
+        $chromeFill = '#FF18212E'
+        $chromeEdge = '#88E9D8B5'
+        $dialogFill = '#FF141B27'
+    }
+    $smBrush = { param([string]$Hex) return [System.Windows.Media.Brush](New-Object System.Windows.Media.BrushConverter).ConvertFromString([string]$Hex) }
+    $edgeGold = & $smBrush $edgeHex
+
     # 1. Buttons: deep blue glass (Close is the soft red), with a clear disabled look.
     foreach ($spec in $ButtonSpecs) {
         $btn = $spec.Button
@@ -42304,32 +42352,32 @@ function Set-AMRSourceManagerGlass {
     } catch {
         try { Write-AMRLog -Message ('Cells kept: ' + $_.Exception.Message) -Level WARNING -Area Overview } catch {}
     }
-    $Grid.Background = New-AMRGlassBrush '#3314202E'
+    $Grid.Background = & $smBrush $gridBg
     $Grid.BorderBrush = $edgeGold
     $Grid.BorderThickness = New-Object System.Windows.Thickness(1)
     $Grid.Padding = New-Object System.Windows.Thickness(2)
     # 3. Text colors in the app palette. Texts are untouched.
     $heading = $null
     foreach ($child in @($Top.Children)) { if ($child -is [System.Windows.Controls.TextBlock] -and -not [object]::ReferenceEquals($child, $Warning) -and -not $heading) { $heading = $child } }
-    if ($heading) { $heading.Foreground = New-AMRGlassBrush '#E9D8B5'; $heading.FontSize = 15 }
+    if ($heading) { $heading.Foreground = & $smBrush $headingInk; $heading.FontSize = 15 }
     if ($Terms) {
-        $Terms.Background = New-AMRGlassBrush '#4010182A'
+        $Terms.Background = & $smBrush $termsBg
         $Terms.BorderBrush = $edgeGold
-        $Terms.Foreground = New-AMRGlassBrush '#D5E1EE'
+        $Terms.Foreground = & $smBrush $termsInk
         $Terms.Height = 52
     }
     # 4. The long explanation stays word for word, inside a small scroll frame.
     [void]$Top.Children.Remove($Warning)
     $Warning.Margin = New-Object System.Windows.Thickness(0)
-    $Warning.Foreground = New-AMRGlassBrush '#E3CB9B'
+    $Warning.Foreground = & $smBrush $warnInk
     $warnScroll = New-Object System.Windows.Controls.ScrollViewer
     $warnScroll.VerticalScrollBarVisibility = 'Auto'; $warnScroll.MaxHeight = 64
     $warnScroll.Content = $Warning
     $warnFrame = New-Object System.Windows.Controls.Border
     $warnFrame.CornerRadius = New-Object System.Windows.CornerRadius(10)
     $warnFrame.BorderThickness = New-Object System.Windows.Thickness(1)
-    $warnFrame.BorderBrush = New-AMRGlassBrush '#55D8B56D'
-    $warnFrame.Background = New-AMRGlassBrush '#2AD8B56D'
+    $warnFrame.BorderBrush = & $smBrush $warnEdge
+    $warnFrame.Background = & $smBrush $warnFill
     $warnFrame.Padding = New-Object System.Windows.Thickness(10,7,6,7)
     $warnFrame.Margin = New-Object System.Windows.Thickness(0,0,0,10)
     $warnFrame.Child = $warnScroll
@@ -42342,8 +42390,8 @@ function Set-AMRSourceManagerGlass {
         # S1u: the one dialog plate (original gradient, 90 percent, no frame, no inset).
         $chrome.Background = New-AMRGlassDialogPlate
     } else {
-        $chrome.Background = New-AMRGlassBrush '#FF18212E'
-        $chrome.BorderBrush = New-AMRGlassBrush '#88E9D8B5'
+        $chrome.Background = & $smBrush $chromeFill
+        $chrome.BorderBrush = & $smBrush $chromeEdge
     }
     $outer = New-Object System.Windows.Controls.Grid
     $r0 = New-Object System.Windows.Controls.RowDefinition; $r0.Height = [System.Windows.GridLength]::Auto
@@ -42356,26 +42404,26 @@ function Set-AMRSourceManagerGlass {
     $titleGrid.Margin = New-Object System.Windows.Thickness(18,12,10,4)
     $titleGrid.Background = [System.Windows.Media.Brushes]::Transparent
     $titleText = New-Object System.Windows.Controls.TextBlock
-    $titleText.Text = $Title; $titleText.FontSize = 14; $titleText.FontWeight = 'Bold'; $titleText.Foreground = New-AMRGlassBrush '#E9D8B5'; $titleText.VerticalAlignment = 'Center'; $titleText.TextTrimming = 'CharacterEllipsis'
+    $titleText.Text = $Title; $titleText.FontSize = 14; $titleText.FontWeight = 'Bold'; $titleText.Foreground = & $smBrush $titleInk; $titleText.VerticalAlignment = 'Center'; $titleText.TextTrimming = 'CharacterEllipsis'
     [System.Windows.Controls.Grid]::SetColumn($titleText,0)
     $closeX = New-Object System.Windows.Controls.Button
     $closeX.Content = [string][char]0x2715; $closeX.Width = 28; $closeX.Height = 28; $closeX.Background = [System.Windows.Media.Brushes]::Transparent
-    $closeX.Foreground = New-AMRGlassBrush '#CBD5E1'; $closeX.BorderThickness = New-Object System.Windows.Thickness(0); $closeX.Cursor = [System.Windows.Input.Cursors]::Hand; $closeX.FocusVisualStyle = $null
+    $closeX.Foreground = & $smBrush $closeInk; $closeX.BorderThickness = New-Object System.Windows.Thickness(0); $closeX.Cursor = [System.Windows.Input.Cursors]::Hand; $closeX.FocusVisualStyle = $null
     try {
         $closeTemplateXaml = @"
 <ControlTemplate xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" TargetType="{x:Type Button}">
   <Grid>
     <Border x:Name="CloseFace" CornerRadius="14" Background="#00000000" BorderBrush="#00000000" BorderThickness="1">
-      <ContentPresenter x:Name="CloseGlyph" HorizontalAlignment="Center" VerticalAlignment="Center" TextElement.Foreground="#FFCBD5E1"/>
+      <ContentPresenter x:Name="CloseGlyph" HorizontalAlignment="Center" VerticalAlignment="Center" TextElement.Foreground="$closeGlyphInk"/>
     </Border>
   </Grid>
   <ControlTemplate.Triggers>
     <Trigger Property="IsMouseOver" Value="True">
-      <Setter TargetName="CloseFace" Property="Background" Value="#55E5646B"/>
-      <Setter TargetName="CloseFace" Property="BorderBrush" Value="#99E5646B"/>
-      <Setter TargetName="CloseGlyph" Property="TextElement.Foreground" Value="#FFFFD9DC"/>
+      <Setter TargetName="CloseFace" Property="Background" Value="$closeHoverFace"/>
+      <Setter TargetName="CloseFace" Property="BorderBrush" Value="$closeHoverEdge"/>
+      <Setter TargetName="CloseGlyph" Property="TextElement.Foreground" Value="$closeHoverGlyph"/>
     </Trigger>
-    <Trigger Property="IsPressed" Value="True"><Setter TargetName="CloseFace" Property="Background" Value="#88B52A38"/></Trigger>
+    <Trigger Property="IsPressed" Value="True"><Setter TargetName="CloseFace" Property="Background" Value="$closePressFace"/></Trigger>
   </ControlTemplate.Triggers>
 </ControlTemplate>
 "@
@@ -42389,7 +42437,7 @@ function Set-AMRSourceManagerGlass {
     [System.Windows.Controls.Grid]::SetRow($Root,1)
     # All visuals above are ready; only now is the window itself changed.
     $Dialog.WindowStyle = 'None'
-    if ($tierA) { $Dialog.AllowsTransparency = $true; $Dialog.Background = [System.Windows.Media.Brushes]::Transparent } else { $Dialog.Background = New-AMRGlassBrush '#FF141B27' }
+    if ($tierA) { $Dialog.AllowsTransparency = $true; $Dialog.Background = [System.Windows.Media.Brushes]::Transparent } else { $Dialog.Background = & $smBrush $dialogFill }
     $Dialog.ResizeMode = 'CanResizeWithGrip'
     $Root.Margin = New-Object System.Windows.Thickness(18,4,18,16)
     [void]$outer.Children.Add($titleGrid); [void]$outer.Children.Add($Root)
