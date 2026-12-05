@@ -313,10 +313,11 @@ function Set-AMRLauncherProgress {
     $script:ProgressValue = $value
     $width = [int][Math]::Round(($script:ProgressTrack.ClientSize.Width * $value) / 100.0)
     $script:ProgressFill.Width = [Math]::Max(0, [Math]::Min($script:ProgressTrack.ClientSize.Width, $width))
+    Set-AMRLauncherRoundedRegion -Control $script:ProgressFill -Radius 6
     $script:PercentLabel.Text = ('{0}%' -f $value)
     $script:StatusLabel.Text = $Status
     $script:DetailLabel.Text = $Detail
-    $script:LauncherForm.Refresh()
+    if ($script:LauncherForm -and -not $script:LauncherForm.IsDisposed) { $script:LauncherForm.Invalidate($true); $script:LauncherForm.Update() }
     Pump-AMRLauncherUI
 }
 
@@ -892,6 +893,21 @@ namespace AMR {
     $script:AMRBoundsReady = $false
     $form = New-Object System.Windows.Forms.Form
     $script:LauncherForm = $form
+    # This form paints its own glass surface, a 1px border and a progress bar, and the entrance
+    # animation resizes it on every tick. Without double buffering WinForms paints the background and
+    # the foreground in separate passes, and a resize repaints only the newly exposed strip, which is
+    # exactly what leaves stray 1px edges behind. SetStyle is protected, so it is invoked directly.
+    try {
+        $styleFlags = [System.Windows.Forms.ControlStyles]::OptimizedDoubleBuffer -bor `
+                      [System.Windows.Forms.ControlStyles]::AllPaintingInWmPaint -bor `
+                      [System.Windows.Forms.ControlStyles]::UserPaint -bor `
+                      [System.Windows.Forms.ControlStyles]::ResizeRedraw
+        $setStyleMethod = [System.Windows.Forms.Control].GetMethod('SetStyle', [System.Reflection.BindingFlags]'Instance,NonPublic')
+        if ($setStyleMethod) { [void]$setStyleMethod.Invoke($form, @($styleFlags, $true)) }
+        $doubleBufferedProperty = [System.Windows.Forms.Form].GetProperty('DoubleBuffered', [System.Reflection.BindingFlags]'Instance,NonPublic')
+        if ($doubleBufferedProperty) { $doubleBufferedProperty.SetValue($form, $true, $null) }
+        $form.UpdateStyles()
+    } catch { }
     $form.Text = 'AMR | WINDOWS UTILITY'
     $form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
     $form.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen
@@ -902,13 +918,25 @@ namespace AMR {
     $form.TopMost = $true
     $form.Opacity = 0
     $script:AMRRing = $null
-    $form.Add_SizeChanged({ Set-AMRLauncherRoundedRegion -Control $script:LauncherForm -Radius 12 }.GetNewClosure())
+    $script:AMRRegionClientSize = [System.Drawing.Size]::Empty
+    $form.Add_SizeChanged({
+        try {
+            if (-not $script:LauncherForm -or $script:LauncherForm.IsDisposed) { return }
+            $nowSize = $script:LauncherForm.ClientSize
+            if ($nowSize -eq $script:AMRRegionClientSize) { return }
+            $script:AMRRegionClientSize = $nowSize
+            Set-AMRLauncherRoundedRegion -Control $script:LauncherForm -Radius 12
+        } catch {}
+    }.GetNewClosure())
     $form.Add_Paint({
         param($paintSender, $paintArgs)
         try {
             $g = $paintArgs.Graphics
             $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
             $pen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(255, 44, 56, 74), 1)
+            # Inset so the 1px stroke lies fully inside the client rect, and therefore inside the rounded
+            # window region. Half a pixel outside the region is what made the border render as broken lines.
+            try { $pen.Alignment = [System.Drawing.Drawing2D.PenAlignment]::Inset } catch {}
             try {
                 $gp = New-Object System.Drawing.Drawing2D.GraphicsPath
                 $rw = $paintSender.ClientSize.Width - 1; $rh = $paintSender.ClientSize.Height - 1
@@ -919,25 +947,12 @@ namespace AMR {
                 $g.DrawPath($pen, $gp)
                 $gp.Dispose()
             } finally { $pen.Dispose() }
-            $trackCtl = $script:ProgressTrack
-            if ($trackCtl -and $trackCtl.Visible) {
-                $trackPath = Get-AMRRoundedPath -X $trackCtl.Left -Y $trackCtl.Top -W $trackCtl.Width -H $trackCtl.Height -R 6
-                try {
-                    $trackBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 32, 43, 58))
-                    try { $g.FillPath($trackBrush, $trackPath) } finally { $trackBrush.Dispose() }
-                } finally { $trackPath.Dispose() }
-                $fillWidth = $script:ProgressFill.Width
-                if ($fillWidth -ge 2) {
-                    $fillPath = Get-AMRRoundedPath -X $trackCtl.Left -Y $trackCtl.Top -W $fillWidth -H $trackCtl.Height -R 6
-                    try {
-                        $fillBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 94, 231, 255))
-                        try { $g.FillPath($fillBrush, $fillPath) } finally { $fillBrush.Dispose() }
-                    } finally { $fillPath.Dispose() }
-                }
-            }
+            # The progress track and fill are real panels that paint themselves inside their own rounded
+            # regions. They used to be transparent panels drawn from this handler, so a width change
+            # repainted only the panel and left the previous segment behind as a bright line.
             if ($script:AMRCaptionPanel -and $script:AMRCaptionPanel.Visible) {
-                $ruleBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 40, 52, 68))
-                try { $g.FillRectangle($ruleBrush, 1, 36, [Math]::Max(1, $paintSender.ClientSize.Width - 2), 1) } finally { $ruleBrush.Dispose() }
+                # The caption rule is its own solid 1px panel. It used to be painted here as well, so two
+                # renderers drew the same line and each erased the other in places.
                 $closePath = Get-AMRRoundedPath -X $script:AMRCloseButton.Left -Y $script:AMRCloseButton.Top -W $script:AMRCloseButton.Width -H $script:AMRCloseButton.Height -R 6
                 try {
                     $closeBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 34, 45, 60))
@@ -1001,7 +1016,7 @@ namespace AMR {
     $captionRule = New-Object System.Windows.Forms.Panel
     $captionRule.Location = New-Object System.Drawing.Point(1, 36)
     $captionRule.Size = New-Object System.Drawing.Size(588, 1)
-    $captionRule.BackColor = [System.Drawing.Color]::Transparent
+    $captionRule.BackColor = [System.Drawing.Color]::FromArgb(255, 40, 52, 68)
     $form.Controls.Add($captionRule)
     $script:AMRCaptionPanel = $caption
     $script:AMRCaptionRule = $captionRule
@@ -1144,14 +1159,16 @@ namespace AMR {
     $script:ProgressTrack = New-Object System.Windows.Forms.Panel
     $script:ProgressTrack.Location = New-Object System.Drawing.Point(42, 187)
     $script:ProgressTrack.Size = New-Object System.Drawing.Size(440, 12)
-    $script:ProgressTrack.BackColor = [System.Drawing.Color]::Transparent
+    $script:ProgressTrack.BackColor = [System.Drawing.Color]::FromArgb(255, 32, 43, 58)
     $form.Controls.Add($script:ProgressTrack)
+    Set-AMRLauncherRoundedRegion -Control $script:ProgressTrack -Radius 6
 
     $script:ProgressFill = New-Object System.Windows.Forms.Panel
     $script:ProgressFill.Location = New-Object System.Drawing.Point(0, 0)
     $script:ProgressFill.Size = New-Object System.Drawing.Size(0, 12)
-    $script:ProgressFill.BackColor = [System.Drawing.Color]::Transparent
+    $script:ProgressFill.BackColor = [System.Drawing.Color]::FromArgb(255, 94, 231, 255)
     $script:ProgressTrack.Controls.Add($script:ProgressFill)
+    Set-AMRLauncherRoundedRegion -Control $script:ProgressFill -Radius 6
 
     $script:PercentLabel = New-Object System.Windows.Forms.Label
     $script:PercentLabel.Location = New-Object System.Drawing.Point(490, 180)
@@ -1184,7 +1201,8 @@ namespace AMR {
     Set-AMRLauncherRoundedRegion -Control $form -Radius 12
 
     $form.Show()
-    $form.Refresh()
+    $form.Invalidate($true)
+    $form.Update()
     # Hide the invoking console only under the real Windows ConsoleHost.
     try {
         if ($Host.Name -eq 'ConsoleHost') {
