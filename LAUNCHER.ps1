@@ -901,6 +901,9 @@ namespace AMR {
     $script:AMRUseSystemBackdrop = $false
     $script:AMRHandoffFlavor = 1
     $script:AMRSurfaceColor = [System.Drawing.Color]::FromArgb(20, 27, 39)
+    # Resting translucency of the whole window. A layered window still honours the rounded Region, so the
+    # see-through comes from the window's own alpha instead of an accent blur that painted square corners.
+    $script:AMRLayerOpacity = 0.94
     $script:AMRBoundsReady = $false
     $form = New-Object System.Windows.Forms.Form
     $script:LauncherForm = $form
@@ -928,7 +931,6 @@ namespace AMR {
     $form.ShowInTaskbar = $true
     $form.TopMost = $true
     $form.Opacity = 0
-    $script:AMRRing = $null
     $script:AMRRegionClientSize = [System.Drawing.Size]::Empty
     $form.Add_SizeChanged({
         try {
@@ -970,29 +972,40 @@ namespace AMR {
                     try { $g.FillPath($closeBrush, $closePath) } finally { $closeBrush.Dispose() }
                 } finally { $closePath.Dispose() }
             }
-            if ($script:AMRRing) {
-                $ringPen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb([int]$script:AMRRing.Alpha, 94, 231, 255), 1)
-                try {
-                    $cx = $paintSender.ClientSize.Width / 2.0; $cy = $paintSender.ClientSize.Height / 2.0
-                    $rr = [double]$script:AMRRing.Radius
-                    $g.DrawEllipse($ringPen, [single]($cx - $rr * 1.4), [single]($cy - $rr * 0.9), [single]($rr * 2.8), [single]($rr * 1.8))
-                } finally { $ringPen.Dispose() }
-            }
         } catch {}
     })
 
     $caption = New-Object System.Windows.Forms.Panel
-    $caption.Location = New-Object System.Drawing.Point(0, 0)
-    $caption.Size = New-Object System.Drawing.Size(590, 36)
+    # Inset by 1px on every edge it touches: a transparent child repaints the parent's background over its
+    # own rectangle, which used to wipe the 1px border stroke along the top and both top corners.
+    $caption.Location = New-Object System.Drawing.Point(1, 1)
+    $caption.Size = New-Object System.Drawing.Size(588, 35)
     $caption.BackColor = [System.Drawing.Color]::Transparent
     $form.Controls.Add($caption)
 
     $captionIcon = New-Object System.Windows.Forms.PictureBox
     $captionIcon.Location = New-Object System.Drawing.Point(14, 7)
     $captionIcon.Size = New-Object System.Drawing.Size(22, 22)
-    $captionIcon.SizeMode = [System.Windows.Forms.PictureBoxSizeMode]::Zoom
+    $captionIcon.SizeMode = [System.Windows.Forms.PictureBoxSizeMode]::Normal
     $captionIcon.BackColor = [System.Drawing.Color]::Transparent
     $caption.Controls.Add($captionIcon)
+    # The icon is drawn here, not scaled by the PictureBox: the default stretch is what made a 64px bitmap
+    # look pixelated at 22px. High-quality bicubic with a high-quality pixel offset is what keeps it crisp.
+    $script:AMRIconBitmap = $null
+    $captionIcon.Add_Paint({
+        param($iconSender, $iconArgs)
+        try {
+            if (-not $script:AMRIconBitmap) { return }
+            $iconGraphics = $iconArgs.Graphics
+            $iconGraphics.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+            $iconGraphics.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+            $iconGraphics.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+            $iconGraphics.CompositingQuality = [System.Drawing.Drawing2D.CompositingQuality]::HighQuality
+            $iconGraphics.CompositingMode = [System.Drawing.Drawing2D.CompositingMode]::SourceOver
+            $destination = New-Object System.Drawing.Rectangle 0, 0, $iconSender.Width, $iconSender.Height
+            $iconGraphics.DrawImage($script:AMRIconBitmap, $destination, 0, 0, $script:AMRIconBitmap.Width, $script:AMRIconBitmap.Height, [System.Drawing.GraphicsUnit]::Pixel)
+        } catch {}
+    })
 
     # Real AMR program icon embedded for first-pixel display; the later icon from the verified app source replaces it.
     try {
@@ -1001,7 +1014,8 @@ namespace AMR {
         $embeddedImageStream = New-Object System.IO.MemoryStream(,$embeddedIconPng)
         try {
             $embeddedImage = [System.Drawing.Image]::FromStream($embeddedImageStream)
-            try { $captionIcon.Image = New-Object System.Drawing.Bitmap($embeddedImage) } finally { $embeddedImage.Dispose() }
+            try { $script:AMRIconBitmap = New-Object System.Drawing.Bitmap($embeddedImage) } finally { $embeddedImage.Dispose() }
+            try { $captionIcon.Invalidate() } catch {}
         } finally { $embeddedImageStream.Dispose() }
         $embeddedIco = New-Object byte[] (22 + $embeddedIconPng.Length)
         $embeddedIco[2] = 1; $embeddedIco[4] = 1
@@ -1077,42 +1091,12 @@ namespace AMR {
         if ($script:AMRBackdropApplied) { return }
         try {
             if (-not $script:LauncherForm -or $script:LauncherForm.IsDisposed -or -not $script:LauncherForm.IsHandleCreated) { return }
-            $hwndBackdrop = $script:LauncherForm.Handle
-            $ok = $false
-            $dark = 1
-            $kind = 3
-            $hrKind = -1
-            if ($script:AMRUseSystemBackdrop) {
-                $hrDark = [AMR.ToolProLauncherNative]::DwmSetWindowAttribute($hwndBackdrop, 20, [ref]$dark, 4)
-                $hrKind = [AMR.ToolProLauncherNative]::DwmSetWindowAttribute($hwndBackdrop, 38, [ref]$kind, 4)
-            }
-            if ($hrKind -eq 0) {
-                $margins = New-Object AMR.MARGINS
-                $margins.Left = -1; $margins.Right = -1; $margins.Top = -1; $margins.Bottom = -1
-                [void][AMR.ToolProLauncherNative]::DwmExtendFrameIntoClientArea($hwndBackdrop, [ref]$margins)
-                $ok = $true
-            } else {
-                $policy = New-Object AMR.AccentPolicy
-                $policy.AccentState = 4
-                $policy.AccentFlags = 2
-                $gradient = [uint32](([uint64]$script:AMRGlassTintAlpha * 16777216) + 2562836)
-                $policy.GradientColor = [BitConverter]::ToInt32([BitConverter]::GetBytes([uint32]$gradient), 0)
-                $size = [Runtime.InteropServices.Marshal]::SizeOf([type][AMR.AccentPolicy])
-                $memory = [Runtime.InteropServices.Marshal]::AllocHGlobal($size)
-                try {
-                    [Runtime.InteropServices.Marshal]::StructureToPtr($policy, $memory, $false)
-                    $data = New-Object AMR.WindowCompositionAttributeData
-                    $data.Attribute = 19
-                    $data.Data = $memory
-                    $data.SizeOfData = $size
-                    $ok = [AMR.ToolProLauncherNative]::SetWindowCompositionAttribute($hwndBackdrop, [ref]$data)
-                } finally { [Runtime.InteropServices.Marshal]::FreeHGlobal($memory) }
-            }
-            if ($ok) {
-                $script:AMRBackdropApplied = $true
-                # Black client pixels let the backdrop show through; plates and text stay opaque.
-                $script:LauncherForm.BackColor = [System.Drawing.Color]::Black
-            }
+            # No accent blur and no DWM frame: both paint the full window rectangle and ignore the rounded
+            # Region, which is what left a square corner and a bright seam along the edge. The surface colour
+            # plus Form.Opacity gives the translucency, and the Region stays the only clip, so the visible
+            # outline is one clean rounded edge.
+            $script:LauncherForm.BackColor = $script:AMRSurfaceColor
+            $script:AMRBackdropApplied = $true
         } catch {}
     }
     $form.Add_Shown($applyBackdrop)
@@ -1237,7 +1221,7 @@ namespace AMR {
         if ($script:LauncherForm -and -not $script:LauncherForm.IsDisposed) {
             $script:LauncherForm.Bounds = $script:AMRBaseBounds
             $script:LauncherForm.MinimumSize = New-Object System.Drawing.Size(590, 310)
-            $script:LauncherForm.Opacity = 1
+            $script:LauncherForm.Opacity = $script:AMRLayerOpacity
             foreach ($entranceControl in $script:AMREntranceControls) { $entranceControl.Visible = $true }
         }
     }
@@ -1249,7 +1233,7 @@ namespace AMR {
         if (-not $script:LauncherForm -or $script:LauncherForm.IsDisposed) { $fadeInTimer.Stop(); return }
         $elapsedMs = ([DateTime]::UtcNow - $fadeInStarted).TotalMilliseconds
         $fadeT = [Math]::Min(1.0, $elapsedMs / 520.0)
-        $script:LauncherForm.Opacity = [Math]::Max(0.0, [Math]::Min(1.0, 1.0 - [Math]::Pow(1.0 - $fadeT, 3.0)))
+        $script:LauncherForm.Opacity = [Math]::Max(0.0, [Math]::Min($script:AMRLayerOpacity, $script:AMRLayerOpacity * (1.0 - [Math]::Pow(1.0 - $fadeT, 3.0))))
         $scaleT = [Math]::Min(1.0, $elapsedMs / 667.0)
         $backC1 = 1.70158; $backC3 = $backC1 + 1.0
         $backEase = 1.0 + $backC3 * [Math]::Pow($scaleT - 1.0, 3.0) + $backC1 * [Math]::Pow($scaleT - 1.0, 2.0)
@@ -1634,8 +1618,11 @@ namespace AMR {
                         $length = [BitConverter]::ToUInt32($iconBytes, $entry + 8)
                         $offset = [BitConverter]::ToUInt32($iconBytes, $entry + 12)
                         if ($w -ge 48 -and $h -ge 48 -and ($offset + $length) -le $iconBytes.Length) {
-                            $chosen = @{ Width = $w; Height = $h; Length = [int]$length; Offset = [int]$offset }
-                            break
+                            # Keep the largest frame rather than the first one: it is the frame that survives a
+                            # downscale to 22px without going soft.
+                            if ($null -eq $chosen -or ($w * $h) -gt ($chosen.Width * $chosen.Height)) {
+                                $chosen = @{ Width = $w; Height = $h; Length = [int]$length; Offset = [int]$offset }
+                            }
                         }
                     }
                     if ($null -ne $chosen) {
@@ -1644,7 +1631,8 @@ namespace AMR {
                         $pngStream = New-Object System.IO.MemoryStream(,$pngBytes)
                         try {
                             $sourceImage = [System.Drawing.Image]::FromStream($pngStream)
-                            try { $captionIcon.Image = New-Object System.Drawing.Bitmap($sourceImage) } finally { $sourceImage.Dispose() }
+                            try { $script:AMRIconBitmap = New-Object System.Drawing.Bitmap($sourceImage) } finally { $sourceImage.Dispose() }
+                            try { $captionIcon.Invalidate() } catch {}
                         } finally { $pngStream.Dispose() }
                         $singleIco = New-Object byte[] (22 + $chosen.Length)
                         $singleIco[2] = 1; $singleIco[4] = 1
@@ -1774,7 +1762,8 @@ namespace AMR {
                         try {
                             $launcherSourceImage = [System.Drawing.Image]::FromStream($launcherPngStream)
                             try {
-                                $captionIcon.Image = New-Object System.Drawing.Bitmap($launcherSourceImage)
+                                $script:AMRIconBitmap = New-Object System.Drawing.Bitmap($launcherSourceImage)
+                                try { $captionIcon.Invalidate() } catch {}
                                 $launcherIcoBytes = New-Object byte[] (22 + $launcherPngBytes.Length)
                                 $launcherIcoBytes[2]=1; $launcherIcoBytes[4]=1
                                 $launcherIcoBytes[6]=[byte]($launcherChosenFrame.Width -band 255)
@@ -2080,7 +2069,6 @@ try {
         $w = [int][Math]::Round($startBounds.Width + (($targetW - $startBounds.Width) * $ease))
         $h = [int][Math]::Round($startBounds.Height + (($targetH - $startBounds.Height) * $ease))
         $form.SetBounds($x, $y, [Math]::Max(1, $w), [Math]::Max(1, $h))
-        if ($u -lt 0.43) { $script:AMRRing = @{ Radius = (40 + 250 * (1.0 - [Math]::Pow(1.0 - ($u / 0.43), 3.0))); Alpha = [int](62 * [Math]::Pow(1.0 - ($u / 0.43), 1.5)) } } else { $script:AMRRing = $null }
         if ($u -gt $flavor.FadeFrom) {
             $fadeT = ($u - $flavor.FadeFrom) / (1.0 - $flavor.FadeFrom)
             $form.Opacity = [Math]::Max(0.0, 1.0 - $fadeT)
@@ -2088,7 +2076,6 @@ try {
         Pump-AMRLauncherUI
         Start-Sleep -Milliseconds 8
     }
-    $script:AMRRing = $null
     $form.Opacity = 0
 
     $form.TopMost = $false
