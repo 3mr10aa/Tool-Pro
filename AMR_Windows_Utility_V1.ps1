@@ -32572,18 +32572,55 @@ function Show-AMRProfessionalSourceManager {
 
 function Show-AMRVendorPackageResults {
     param([Parameter(Mandatory=$true)][object]$Device,[Parameter(Mandatory=$true)][object[]]$Candidates)
-    $dialog=New-Object System.Windows.Window;$dialog.Title='Direct Vendor Package Discovery – '+[string]$Device.DeviceName;$dialog.Width=1050;$dialog.Height=590;$dialog.MinWidth=820;$dialog.MinHeight=430;$dialog.WindowStartupLocation='CenterOwner';$dialog.ResizeMode='CanResize';$dialog.Background=$(Get-AMRDeckBrush('#111C2B'));$dialog.Foreground=$(Get-AMRDeckBrush('#E7EDF5'));if($script:Window -and $script:Window.IsVisible){$dialog.Owner=$script:Window}
+    # Step D: the colours this dialog sets follow the active theme when it opens. Dark keeps the literals it
+    # has always used; light takes the app's light values so the note, the detail line and the list field read
+    # on the pale plate instead of going through the generic dark-to-light curve.
+    $light = ([string]$script:AMRDeckTheme -eq 'Light')
+    if ($light) {
+        $windowBg = '#FFECF1F7'; $windowInk = '#FF0B1522'
+        $noteInk = '#FF4E5F74'; $detailInk = '#FF2F6690'; $gridBg = '#E6FFFFFF'
+    } else {
+        $windowBg = '#111C2B'; $windowInk = '#E7EDF5'
+        $noteInk = '#FCD9A6'; $detailInk = '#93C5FD'; $gridBg = '#111B29'
+    }
+    $dialog=New-Object System.Windows.Window;$dialog.Title='Direct Vendor Package Discovery – '+[string]$Device.DeviceName;$dialog.Width=1050;$dialog.Height=590;$dialog.MinWidth=820;$dialog.MinHeight=430;$dialog.WindowStartupLocation='CenterOwner';$dialog.ResizeMode='CanResize';$dialog.Background=$(Get-AMRDeckBrush $windowBg);$dialog.Foreground=$(Get-AMRDeckBrush $windowInk);if($script:Window -and $script:Window.IsVisible){$dialog.Owner=$script:Window}
     $root=New-Object System.Windows.Controls.DockPanel;$root.Margin=[System.Windows.Thickness]::new(14)
-    $note=New-Object System.Windows.Controls.TextBlock;$note.Text='Multi-source vendor coverage: Dell Driver Pack Catalog, HP Client Driver Pack Catalog plus HP HPIA individual SoftPaqs, and Lenovo CDRT provide model/OS-scoped package candidates where published. HP ZBook platforms receive exact SystemID/model + Windows-release matching and prioritized HPIA platform SoftPaq discovery, including platform-listed biometric packages. HP Victus and other consumer HP models use exact HP Support Drivers product lookup when a business catalog entry is not published; no cross-model package substitution is made. MSI and GIGABYTE add exact motherboard-model metadata and official package links. Other supported OEM, motherboard, component, storage, peripheral and system-integrator vendors appear as official portal leads. Portal leads are not packages. OEM packages remain non-installable until extraction and INF/CAT validation; AMR will not execute vendor EXEs automatically.';$note.TextWrapping='Wrap';$note.Margin=[System.Windows.Thickness]::new(0,0,0,10);$note.Foreground=$(Get-AMRDeckBrush('#FCD9A6'));[System.Windows.Controls.DockPanel]::SetDock($note,'Top');[void]$root.Children.Add($note)
-    $grid=New-Object System.Windows.Controls.ListView;$grid.SelectionMode='Single';$grid.ItemsSource=$Candidates;$grid.Background=$(Get-AMRDeckBrush('#111B29'));$grid.Foreground=[System.Windows.Media.Brushes]::White
+    $note=New-Object System.Windows.Controls.TextBlock;$note.Text='Multi-source vendor coverage: Dell Driver Pack Catalog, HP Client Driver Pack Catalog plus HP HPIA individual SoftPaqs, and Lenovo CDRT provide model/OS-scoped package candidates where published. HP ZBook platforms receive exact SystemID/model + Windows-release matching and prioritized HPIA platform SoftPaq discovery, including platform-listed biometric packages. HP Victus and other consumer HP models use exact HP Support Drivers product lookup when a business catalog entry is not published; no cross-model package substitution is made. MSI and GIGABYTE add exact motherboard-model metadata and official package links. Other supported OEM, motherboard, component, storage, peripheral and system-integrator vendors appear as official portal leads. Portal leads are not packages. OEM packages remain non-installable until extraction and INF/CAT validation; AMR will not execute vendor EXEs automatically.';$note.TextWrapping='Wrap';$note.Margin=[System.Windows.Thickness]::new(0,0,0,10);$note.Foreground=$(Get-AMRDeckBrush $noteInk);[System.Windows.Controls.DockPanel]::SetDock($note,'Top');[void]$root.Children.Add($note)
+    $grid=New-Object System.Windows.Controls.ListView;$grid.SelectionMode='Single';$grid.ItemsSource=$Candidates;$grid.Background=$(Get-AMRDeckBrush $gridBg);if($light){$grid.Foreground=$(Get-AMRDeckBrush '#FF0B1522')}else{$grid.Foreground=[System.Windows.Media.Brushes]::White}
     $view=New-Object System.Windows.Controls.GridView
     foreach($colDef in @(@('Rank',50,'ComparisonRank'),@('Vendor',75,'Source'),@('Driver / Package',250,'Title'),@('Model',150,'Model'),@('Version',80,'Version'),@('Date',90,'DriverDate'),@('OS',80,'OS'),@('Match',190,'MatchConfidence'),@('Downloaded',85,'IsDownloaded'))){$col=New-Object System.Windows.Controls.GridViewColumn;$col.Header=$colDef[0];$col.Width=[double]$colDef[1];$col.DisplayMemberBinding=[System.Windows.Data.Binding]::new([string]$colDef[2]);[void]$view.Columns.Add($col)};$grid.View=$view;[void]$root.Children.Add($grid)
+    # Step D: the list takes the same glass row, header and cell treatment as the Candidate and Source managers,
+    # so this dialog stops showing Windows system chrome inside an AMR window.
+    try { $grid.ItemContainerStyle = New-AMRGlassListRowStyle } catch { try { Write-AMRLog -Message ('Vendor results rows kept: ' + $_.Exception.Message) -Level WARNING -Area Overview } catch {} }
+    try { $grid.Resources[[System.Windows.Controls.GridViewColumnHeader]] = (New-AMRGlassHeaderStyle) } catch { try { Write-AMRLog -Message ('Vendor results header kept: ' + $_.Exception.Message) -Level WARNING -Area Overview } catch {} }
+    try { Enable-AMRGridTouchScroll -Window $dialog -Grid $grid } catch { try { Write-AMRLog -Message ('Vendor results touch scrolling not enabled: ' + $_.Exception.Message) -Level WARNING -Area Overview } catch {} }
+    # Step D: cell templates, so the row text follows the theme instead of the column's default binding.
+    try {
+        foreach ($gridColumn in @($view.Columns)) {
+            $columnPath = ''
+            try { $columnPath = [string]$gridColumn.DisplayMemberBinding.Path.Path } catch {}
+            if ([string]::IsNullOrWhiteSpace($columnPath)) { continue }
+            $cellTemplate = New-AMRGlassCellTemplate -Path $columnPath
+            if ($cellTemplate) { $gridColumn.DisplayMemberBinding = $null; $gridColumn.CellTemplate = $cellTemplate }
+        }
+    } catch { try { Write-AMRLog -Message ('Vendor results cells kept: ' + $_.Exception.Message) -Level WARNING -Area Overview } catch {} }
     $bottom=New-Object System.Windows.Controls.StackPanel;$bottom.Orientation='Vertical';$bottom.Margin=[System.Windows.Thickness]::new(0,10,0,0);[System.Windows.Controls.DockPanel]::SetDock($bottom,'Bottom')
-    $detail=New-Object System.Windows.Controls.TextBlock;$detail.TextWrapping='Wrap';$detail.Foreground=$(Get-AMRDeckBrush('#93C5FD'));$detail.Margin=[System.Windows.Thickness]::new(0,0,0,8);[void]$bottom.Children.Add($detail)
+    $detail=New-Object System.Windows.Controls.TextBlock;$detail.TextWrapping='Wrap';$detail.Foreground=$(Get-AMRDeckBrush $detailInk);$detail.Margin=[System.Windows.Thickness]::new(0,0,0,8);[void]$bottom.Children.Add($detail)
     $buttons=New-Object System.Windows.Controls.StackPanel;$buttons.Orientation='Horizontal';$buttons.HorizontalAlignment='Right'
     $download=New-Object System.Windows.Controls.Button;$download.Content='Download & Verify Selected';$download.Width=205;$download.Height=34;$download.Margin=[System.Windows.Thickness]::new(0,0,8,0);$download.Background=$(Get-AMRDeckBrush('#2563EB'));$download.Foreground=[System.Windows.Media.Brushes]::White
     $open=New-Object System.Windows.Controls.Button;$open.Content='Open Official Package URL';$open.Width=175;$open.Height=34;$open.Margin=[System.Windows.Thickness]::new(0,0,8,0);$open.Background=$(Get-AMRDeckBrush('#245B46'));$open.Foreground=$(Get-AMRDeckBrush('#E8FFF3'));$open.BorderBrush=$(Get-AMRDeckBrush('#55A987'));$open.BorderThickness=[System.Windows.Thickness]::new(1)
     $close=New-Object System.Windows.Controls.Button;$close.Content='Close';$close.Width=90;$close.Height=34;$close.Background=$(Get-AMRDeckBrush('#252F3D'));$close.Foreground=$(Get-AMRDeckBrush('#E2EAF3'));$close.BorderBrush=$(Get-AMRDeckBrush('#48596D'));$close.BorderThickness=[System.Windows.Thickness]::new(1);$close.Add_Click({$dialog.Close()})
+    # Step D: the three buttons take the shared dialog button style. Close is the soft red, as in the managers.
+    foreach ($vprSpec in @(@($download,'Blue'),@($open,'Blue'),@($close,'Red'))) {
+        try {
+            $vprBtn = $vprSpec[0]
+            $vprBtn.Style = New-AMRGlassButtonStyle -Role ([string]$vprSpec[1]) -Animated
+            $vprBtn.ClearValue([System.Windows.Controls.Control]::BackgroundProperty)
+            $vprBtn.ClearValue([System.Windows.Controls.Control]::BorderBrushProperty)
+            $vprBtn.ClearValue([System.Windows.Controls.Control]::BorderThicknessProperty)
+            $vprBtn.ClearValue([System.Windows.Controls.Control]::ForegroundProperty)
+        } catch { try { Write-AMRLog -Message ('Vendor results button kept its original look: ' + $_.Exception.Message) -Level WARNING -Area Overview } catch {} }
+    }
     $open.Add_Click({if($grid.SelectedItem -and $grid.SelectedItem.PackageUrl){Start-Process -FilePath ([string]$grid.SelectedItem.PackageUrl) -ErrorAction SilentlyContinue}})
     $download.Add_Click(({
         if(-not $grid.SelectedItem -or [bool]$grid.SelectedItem.IsDownloaded){return}
