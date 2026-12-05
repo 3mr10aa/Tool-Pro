@@ -378,6 +378,93 @@ function ConvertTo-AMRInt {
     return $Default
 }
 
+function Read-AMREventsTelemetryEvents {
+    # New action lines never go into the visible log. The utility writes one JSON object per line to
+    # <TelemetryRoot>\action-events-<yyyyMMdd>.jsonl, a hidden file next to the telemetry state, and this
+    # reader hands those objects straight to the batch. There is no text format to parse and no numbers
+    # to unmask: the utility wrote the event, not a sentence about the event.
+    param([string]$From, [string]$To, [string]$SessionId = '')
+
+    $out = New-Object System.Collections.ArrayList
+    if ([string]::IsNullOrWhiteSpace($TelemetryRoot)) { return @() }
+    if (-not (Test-Path -LiteralPath $TelemetryRoot -PathType Container)) { return @() }
+
+    $fromUtc = $null
+    $toUtc = $null
+    try { if (-not [string]::IsNullOrWhiteSpace($From)) { $fromUtc = [DateTimeOffset]::Parse($From, [System.Globalization.CultureInfo]::InvariantCulture).UtcDateTime } } catch {}
+    try { if (-not [string]::IsNullOrWhiteSpace($To)) { $toUtc = [DateTimeOffset]::Parse($To, [System.Globalization.CultureInfo]::InvariantCulture).UtcDateTime } } catch {}
+    if ($null -eq $fromUtc) { $fromUtc = [DateTime]::UtcNow.AddHours(-12) }
+    if ($null -eq $toUtc) { $toUtc = [DateTime]::UtcNow.AddMinutes(5) }
+
+    $stamps = New-Object System.Collections.ArrayList
+    foreach ($day in @($fromUtc.Date.AddDays(-1), $fromUtc.Date, $fromUtc.Date.AddDays(1))) {
+        $key = $day.ToString('yyyyMMdd')
+        if (-not $stamps.Contains($key)) { [void]$stamps.Add($key) }
+    }
+
+    foreach ($stamp in $stamps) {
+        foreach ($suffix in @('', '.1')) {
+            $path = (Join-Path $TelemetryRoot ('action-events-{0}.jsonl' -f $stamp)) + $suffix
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
+            $lines = $null
+            try { $lines = [System.IO.File]::ReadAllLines($path) } catch { continue }
+            foreach ($line in $lines) {
+                $text = ([string]$line).Trim()
+                if (-not $text) { continue }
+                $obj = $null
+                try { $obj = $text | ConvertFrom-Json } catch { continue }
+                if ($null -eq $obj) { continue }
+                $kind = [string]$obj.kind
+                if ($kind -notmatch '^[a-z][a-z0-9]*\.[a-z0-9_]+$') { continue }
+                $at = $null
+                try {
+                    $stampText = ConvertTo-AMRIsoTime -Value $obj.occurredAt
+                    if ([string]::IsNullOrWhiteSpace($stampText)) { continue }
+                    $at = [DateTimeOffset]::Parse($stampText, [System.Globalization.CultureInfo]::InvariantCulture).UtcDateTime
+                } catch { continue }
+                # A line that names this session belongs to it whatever its clock says. The time window is
+                # only the fallback for lines that carry no session id.
+                $lineSession = [string]$obj.sessionId
+                $sameSession = ($SessionId -and $lineSession -and ($lineSession -eq $SessionId))
+                if (-not $sameSession -and ($at -lt $fromUtc -or $at -gt $toUtc)) { continue }
+
+                $id = [string]$obj.eventId
+                $parsedId = [Guid]::Empty
+                if (-not [Guid]::TryParse($id, [ref]$parsedId)) { $id = [Guid]::NewGuid().ToString() }
+
+                $event = [ordered]@{
+                    eventId    = $id
+                    sequence   = 0
+                    occurredAt = $at.ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
+                    kind       = $kind
+                    area       = $(if ([string]::IsNullOrWhiteSpace([string]$obj.area)) { 'System' } else { [string]$obj.area })
+                    status     = $(if ([string]::IsNullOrWhiteSpace([string]$obj.status)) { 'unknown' } else { [string]$obj.status })
+                }
+                if (-not [string]::IsNullOrWhiteSpace([string]$obj.target)) { $event.target = [string]$obj.target }
+                foreach ($field in @('durationMs', 'itemCount', 'sizeBytes')) {
+                    $raw = $obj.$field
+                    if ($null -eq $raw) { continue }
+                    $number = 0L
+                    if ([long]::TryParse(([string]$raw).Trim(), [ref]$number) -and $number -ge 0) { $event[$field] = $number }
+                }
+                foreach ($field in @('actionId', 'parentActionId')) {
+                    $value = [string]$obj.$field
+                    $parsedRef = [Guid]::Empty
+                    if ([Guid]::TryParse($value, [ref]$parsedRef)) { $event[$field] = $value }
+                }
+                if ($null -ne $obj.error) {
+                    $code = [string]$obj.error.code
+                    $message = [string]$obj.error.message
+                    if ($code -or $message) { $event.error = [ordered]@{ code = $(if ($code) { $code } else { 'error' }); message = $message } }
+                }
+                if ($null -ne $obj.detail) { $event.detail = $obj.detail }
+                [void]$out.Add($event)
+            }
+        }
+    }
+    return @($out)
+}
+
 function ConvertTo-AMREvents {
     # The filter. One event per operation, repeats collapsed, per-item noise aggregated.
     param([string[]]$Lines)
@@ -393,6 +480,7 @@ function ConvertTo-AMREvents {
     $appEnded = @{}
     $sessionStartAt = $null
     $sessionEndAt = $null
+    $sessionId = ''
     $sessionSeconds = 0
     # Worker lines can carry a PROG:<percent>| prefix in front of the normal header.
     $header = [regex]'^(?:PROG:\d+\|)?\[(?<ts>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3})\] \[(?<lvl>[A-Z]+)\] \[(?<area>[^\]]*)\] (?<msg>.*)$'
@@ -406,7 +494,12 @@ function ConvertTo-AMREvents {
         $area = $m.Groups['area'].Value
         $msg = $m.Groups['msg'].Value
 
-        if ($msg -like '*SESSION START |*') { if (-not $sessionStartAt) { $sessionStartAt = $ts }; continue }
+        if ($msg -like '*SESSION START |*') {
+            if (-not $sessionStartAt) { $sessionStartAt = $ts }
+            $sidMatch = [regex]::Match($msg, 'Id=(?<id>[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})')
+            if ($sidMatch.Success) { $sessionId = $sidMatch.Groups['id'].Value }
+            continue
+        }
         if ($msg -like '*SESSION END |*') {
             $sessionEndAt = $ts
             $d = [regex]::Match($msg, 'OpenDuration=(?<h>\d{2}):(?<mi>\d{2}):(?<s>\d{2})')
@@ -685,6 +778,27 @@ function ConvertTo-AMREvents {
         $emitted = $emitted + 1
     }
 
+    # New action lines live in the hidden telemetry file, never in the visible log. They arrive already
+    # structured, so merge them here before the summary counts what the session produced.
+    $telemetryEvents = @(Read-AMREventsTelemetryEvents -From $sessionStartAt -To $sessionEndAt -SessionId $sessionId)
+    if ($telemetryEvents.Count -gt 0) {
+        # Kinds the visible log already produces are never taken from the telemetry file as well. Those
+        # lines stay where they are today; only the new kinds travel in the telemetry file.
+        $logOwned = @('ui.tab', 'install.app', 'session.summary', 'log.error', 'tweak.apply', 'tweak.no_change', 'install.downloads')
+        $seen = @{}
+        foreach ($existing in $events) {
+            $seen[(([string]$existing.kind) + '|' + ([string]$existing.occurredAt) + '|' + ([string]$existing.target) + '|' + ([string]$existing.status))] = $true
+        }
+        foreach ($item in $telemetryEvents) {
+            if ($logOwned -contains [string]$item.kind) { continue }
+            $key = (([string]$item.kind) + '|' + ([string]$item.occurredAt) + '|' + ([string]$item.target) + '|' + ([string]$item.status))
+            # Only a collision with a log-derived event is skipped. Two telemetry events that share a
+            # second, a kind and a target are both real: a start and a finish often land in one second.
+            if ($seen.ContainsKey($key)) { continue }
+            [void]$events.Add($item)
+        }
+    }
+
     # Session summary: the one event that makes the rest auditable, including what was filtered out.
     # A session with no SESSION END (killed, crashed) still gets a summary, stamped at its start.
     $script:LastSessionEndAt = $sessionEndAt
@@ -700,6 +814,7 @@ function ConvertTo-AMREvents {
         tweakRecords = $tweaks.Count
         tabSwitches = $tabs.Count
         downloads = @($events | Where-Object { $_.kind -eq 'download.file' }).Count
+        telemetryEvents = $telemetryEvents.Count
         emittedEvents = $events.Count + 1
         filteredOut = [Math]::Max(0, $counts.Lines - ($events.Count + 1))
     })))
