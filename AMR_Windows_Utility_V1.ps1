@@ -40116,6 +40116,12 @@ function New-AMRGlassButtonStyle {
     param([string]$Role = 'Blue',[switch]$Animated)
     $c = @{ Top='#F23A6FE0'; Bottom='#F21B3FA0'; Edge='#CC3F6FE0'; HoverTop='#FF2F63DB'; HoverBottom='#FF16379A'; PressTop='#FF1F4FB8'; PressBottom='#FF122C78'; HoverEdge='#FF5B8CF5'; Sheen='#26FFFFFF' }
     if ($Role -eq 'Red') { $c = @{ Top='#D9E5646B'; Bottom='#D9A52030'; Edge='#99FFC2C6'; HoverTop='#F2F2808A'; HoverBottom='#F2C22A3C'; PressTop='#FFB8303F'; PressBottom='#FF7F1624'; HoverEdge='#FFFFFFFF'; Sheen='#55FFFFFF' } }
+    # Step B: in light the roles resolve from the palette, so a dialog's buttons are not deep blue and
+    # salmon on the pale plate. Blue is the accent fill with white text, Red a deep red with white text.
+    if ([string]$script:AMRDeckTheme -eq 'Light') {
+        if ($Role -eq 'Red') { $c = @{ Top='#FFDC2626'; Bottom='#FFA81616'; Edge='#CCB30909'; HoverTop='#FFC81E1E'; HoverBottom='#FF93120F'; PressTop='#FFA81616'; PressBottom='#FF7C0F0C'; HoverEdge='#FFB30909'; Sheen='#40FFFFFF' } }
+        else { $c = @{ Top='#FF2F6690'; Bottom='#FF2A5B80'; Edge='#CC2A5B80'; HoverTop='#FF2A5B80'; HoverBottom='#FF24506F'; PressTop='#FF24506F'; PressBottom='#FF1F4560'; HoverEdge='#FF2F6690'; Sheen='#33FFFFFF' } }
+    }
     # A4: -Animated adds a 220 ms hover (glow fades in, tiny lift). Used only by the Candidate and Source manager windows.
     $rootOpen = '<Grid>'
     $overlayXaml = ''
@@ -42257,7 +42263,11 @@ function Set-AMRSourceManagerGlass {
             $disabled = New-Object System.Windows.Trigger
             $disabled.Property = [System.Windows.UIElement]::IsEnabledProperty
             $disabled.Value = $false
-            [void]$disabled.Setters.Add((New-Object System.Windows.Setter([System.Windows.UIElement]::OpacityProperty, [double]0.42)))
+            # A disabled button has to read as disabled, not as broken: on the light plate 0.42 washes the
+            # fill out to almost nothing, so light keeps a little more of it.
+            $disabledOpacity = 0.42
+            if ([string]$script:AMRDeckTheme -eq 'Light') { $disabledOpacity = 0.55 }
+            [void]$disabled.Setters.Add((New-Object System.Windows.Setter([System.Windows.UIElement]::OpacityProperty, [double]$disabledOpacity)))
             [void]$style.Triggers.Add($disabled)
             $btn.Style = $style
             $btn.ClearValue([System.Windows.Controls.Control]::BackgroundProperty)
