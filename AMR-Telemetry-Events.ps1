@@ -63,8 +63,23 @@ function ConvertTo-AMRUtcStamp {
     param([string]$Text)
     try {
         $local = [datetime]::ParseExact($Text, 'yyyy-MM-dd HH:mm:ss.fff', [System.Globalization.CultureInfo]::InvariantCulture)
-        return [DateTimeOffset]::new([datetime]::SpecifyKind($local, [System.DateTimeKind]::Local)).ToString('o')
+        # Contract v2: every timestamp leaves the machine as UTC with a Z suffix, never a local offset.
+        return [DateTimeOffset]::new([datetime]::SpecifyKind($local, [System.DateTimeKind]::Local)).UtcDateTime.ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
     } catch { return [DateTime]::UtcNow.ToString('o') }
+}
+
+function ConvertTo-AMRIsoTime {
+    # ConvertFrom-Json on Windows PowerShell 5.1 turns an ISO string into a DateTime, and re-emitting it
+    # gives the machine's local format ("12/05/2026 00:00:00"). Anything that leaves this script as a
+    # timestamp goes back out as ISO 8601 UTC.
+    param($Value)
+    if ($null -eq $Value) { return '' }
+    if ($Value -is [datetime]) {
+        $utc = $Value
+        if ($Value.Kind -eq [System.DateTimeKind]::Unspecified) { $utc = [datetime]::SpecifyKind($Value, [System.DateTimeKind]::Utc) }
+        return $utc.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
+    }
+    return [string]$Value
 }
 
 function Get-AMREventsConsent {
@@ -90,6 +105,12 @@ function Get-AMREventsInstallSecret {
     try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
     $secret = ([BitConverter]::ToString($bytes) -replace '-', '').ToLowerInvariant()
     [System.IO.File]::WriteAllText($SecretPath, $secret, (New-Object System.Text.UTF8Encoding($false)))
+    # Both senders read and write this one file. If the collector created it in the same instant, the
+    # value on disk wins: read it back so the two can never end up holding different secrets.
+    try {
+        $written = (Get-Content -LiteralPath $SecretPath -Raw -ErrorAction Stop).Trim()
+        if ($written -match '^[A-Fa-f0-9]{64}$') { return $written.ToLowerInvariant() }
+    } catch {}
     return $secret
 }
 
@@ -269,10 +290,39 @@ function Read-AMREventsSlice {
     return @($collected)
 }
 
+function ConvertTo-AMRDetailMap {
+    # Log fields arrive as text. A count, an exit code or a flag must reach the database as a number or
+    # a boolean, not as the string "0" or "False", or every later query has to cast it. Only known keys
+    # are converted, so a name or a version that happens to be digits stays text.
+    param($Detail)
+    $numericKeys = @('exitCode','hresult','devices','drivers','outdated','errors','results','rows','deleted','failed',
+                     'switches','dwellSeconds','repeatCount','logLines','continuationLines','distinctErrorMessages',
+                     'tweakRecords','tabSwitches','downloads','distinct','filteredOut','emittedEvents','warnings')
+    $booleanKeys = @('verified','rebootRequired','aborted','silent','success')
+    $map = [ordered]@{}
+    foreach ($key in $Detail.Keys) {
+        $value = $Detail[$key]
+        if ($value -is [string]) {
+            $text = $value.Trim()
+            if ($booleanKeys -contains $key -and ($text -eq 'True' -or $text -eq 'False')) {
+                $map[$key] = [bool]($text -eq 'True')
+                continue
+            }
+            if ($numericKeys -contains $key -and $text -match '^-?\d+$') {
+                $map[$key] = [long]$text
+                continue
+            }
+        }
+        $map[$key] = $value
+    }
+    return $map
+}
+
 function New-AMREvent {
     param(
         [string]$Kind, [string]$Area, [string]$Status, [string]$At, [string]$Target = '',
-        [int]$DurationMs = -1, $Detail = $null, [string]$ErrorCode = '', [string]$ErrorMessage = ''
+        [int]$DurationMs = -1, $Detail = $null, [string]$ErrorCode = '', [string]$ErrorMessage = '',
+        [string]$ActionId = '', [string]$ParentActionId = '', [long]$ItemCount = -1, [long]$SizeBytes = -1
     )
     $event = [ordered]@{
         eventId = [Guid]::NewGuid().ToString()
@@ -284,10 +334,48 @@ function New-AMREvent {
     }
     if ($Target) { $event.target = $Target }
     if ($DurationMs -ge 0) { $event.durationMs = $DurationMs }
-    if ($Detail) { $event.detail = $Detail }
+    if ($ItemCount -ge 0) { $event.itemCount = $ItemCount }
+    if ($SizeBytes -ge 0) { $event.sizeBytes = $SizeBytes }
+    if ($ActionId) { $event.actionId = $ActionId }
+    if ($ParentActionId) { $event.parentActionId = $ParentActionId }
+    if ($Detail) { $event.detail = (ConvertTo-AMRDetailMap -Detail $Detail) }
     if ($ErrorCode) { $event.error = [ordered]@{ code = $ErrorCode; message = $ErrorMessage } }
     elseif ($ErrorMessage) { $event.error = [ordered]@{ code = 'error'; message = $ErrorMessage } }
     return $event
+}
+
+function ConvertTo-AMRFieldMap {
+    # "Prefix | Key=value | Key=value" -> hashtable. Missing or malformed pairs are ignored, never thrown.
+    param([string]$Message, [string]$Prefix)
+    if ([string]::IsNullOrEmpty($Message) -or -not $Message.StartsWith($Prefix)) { return $null }
+    $map = @{}
+    foreach ($part in ($Message.Substring($Prefix.Length) -split '\|')) {
+        $p = $part.Trim()
+        if (-not $p) { continue }
+        $i = $p.IndexOf('=')
+        if ($i -lt 1) { continue }
+        $map[$p.Substring(0, $i).Trim()] = $p.Substring($i + 1).Trim()
+    }
+    return $map
+}
+
+function ConvertTo-AMREventStatus {
+    # One vocabulary for every parser: ok/succeeded/true -> succeeded, fail/error -> failed, otherwise partial.
+    param([string]$Text)
+    $v = ([string]$Text).Trim().ToLowerInvariant()
+    if ($v -in @('ok','succeeded','success','true','yes','1')) { return 'succeeded' }
+    if ($v -in @('fail','failed','error','false','no','0')) { return 'failed' }
+    if ($v -in @('partial','partialfailure')) { return 'partial' }
+    if ($v -in @('skipped','skip')) { return 'skipped' }
+    if ($v -in @('nochange','no change')) { return 'no_change' }
+    return 'partial'
+}
+
+function ConvertTo-AMRInt {
+    param([string]$Text, [long]$Default = -1)
+    $n = 0L
+    if ([long]::TryParse(([string]$Text).Trim(), [ref]$n)) { return $n }
+    return $Default
 }
 
 function ConvertTo-AMREvents {
@@ -375,10 +463,124 @@ function ConvertTo-AMREvents {
             continue
         }
 
-        # Cleanup start line (the completion, cancel or cut-off case is covered by the session summary).
+        # Cleanup: the utility already writes both the start and the verified result. v1 read only the start,
+        # which is why a finished cleanup looked like it never finished.
         $cleanup = [regex]::Match($msg, '^(?<kind>[A-Za-z0-9 _-]+) TEMP cleanup started: (?<label>.*)$')
         if ($cleanup.Success) {
-            [void]$events.Add((New-AMREvent -Kind 'cleanup.temp' -Area 'Cleanup' -Status 'started' -At $ts -Target $cleanup.Groups['label'].Value.Trim() -Detail ([ordered]@{ kind = $cleanup.Groups['kind'].Value.Trim() })))
+            $cleanupId = [Guid]::NewGuid().ToString()
+            $script:CleanupActionId = $cleanupId
+            [void]$events.Add((New-AMREvent -Kind 'files.cleanup' -Area 'Cleanup' -Status 'started' -At $ts -Target $cleanup.Groups['kind'].Value.Trim() -ActionId $cleanupId -Detail ([ordered]@{ mode = $cleanup.Groups['label'].Value.Trim().TrimEnd('.') })))
+            continue
+        }
+        $cleanupDone = [regex]::Match($msg, '^(?<kind>[A-Za-z0-9 _-]+) TEMP cleanup verified: (?<deleted>\d+) top-level entries deleted; (?<failed>\d+) failed\.?$')
+        if ($cleanupDone.Success) {
+            $failedCount = [int]$cleanupDone.Groups['failed'].Value
+            $status = 'succeeded'
+            if ($failedCount -gt 0) { $status = 'partial' }
+            $actionId = [string]$script:CleanupActionId
+            if ([string]::IsNullOrWhiteSpace($actionId)) { $actionId = [Guid]::NewGuid().ToString() }
+            [void]$events.Add((New-AMREvent -Kind 'files.cleanup' -Area 'Cleanup' -Status $status -At $ts -Target $cleanupDone.Groups['kind'].Value.Trim() -ItemCount ([int]$cleanupDone.Groups['deleted'].Value) -ActionId $actionId -Detail ([ordered]@{ deleted = [int]$cleanupDone.Groups['deleted'].Value; failed = $failedCount })))
+            $script:CleanupActionId = $null
+            continue
+        }
+
+        # Files: one line per failed deletion (full path and reason), one counted line per folder for the rest.
+        $deleteFailed = ConvertTo-AMRFieldMap -Message $msg -Prefix 'Delete failed |'
+        if ($null -ne $deleteFailed) {
+            $reason = [string]$deleteFailed['Reason']
+            $code = 'delete_failed'
+            if ($reason) { $code = ([regex]::Replace($reason.ToLowerInvariant(), '[^a-z0-9]+', '_')).Trim('_') }
+            [void]$events.Add((New-AMREvent -Kind 'files.delete' -Area 'Cleanup' -Status 'failed' -At $ts -Target ([string]$deleteFailed['Path']) -ParentActionId ([string]$script:CleanupActionId) -ErrorCode $code -ErrorMessage $reason -Detail ([ordered]@{ hresult = [string]$deleteFailed['HResult']; reason = $reason })))
+            continue
+        }
+        $deleteSummary = ConvertTo-AMRFieldMap -Message $msg -Prefix 'Delete summary |'
+        if ($null -ne $deleteSummary) {
+            $failedCount = ConvertTo-AMRInt -Text ([string]$deleteSummary['Failed']) -Default 0
+            $status = 'succeeded'
+            if ($failedCount -gt 0) { $status = 'partial' }
+            [void]$events.Add((New-AMREvent -Kind 'files.delete' -Area 'Cleanup' -Status $status -At $ts -Target ([string]$deleteSummary['Folder']) -ItemCount (ConvertTo-AMRInt -Text ([string]$deleteSummary['Deleted']) -Default 0) -ParentActionId ([string]$script:CleanupActionId) -Detail ([ordered]@{ deleted = ConvertTo-AMRInt -Text ([string]$deleteSummary['Deleted']) -Default 0; failed = $failedCount })))
+            continue
+        }
+
+        # Driver Center: search, scan, install, rollback.
+        $driverSearch = ConvertTo-AMRFieldMap -Message $msg -Prefix 'Driver search |'
+        if ($null -ne $driverSearch) {
+            $seconds = ConvertTo-AMRInt -Text ([string]$driverSearch['DurationSeconds'])
+            $duration = -1
+            if ($seconds -ge 0) { $duration = [int]($seconds * 1000) }
+            [void]$events.Add((New-AMREvent -Kind 'drivers.search' -Area 'Driver Center' -Status 'succeeded' -At $ts -DurationMs $duration -ItemCount (ConvertTo-AMRInt -Text ([string]$driverSearch['Results']) -Default 0) -Detail ([ordered]@{ query = [string]$driverSearch['Query']; source = [string]$driverSearch['Source']; results = ConvertTo-AMRInt -Text ([string]$driverSearch['Results']) -Default 0 })))
+            continue
+        }
+        $scanStarted = ConvertTo-AMRFieldMap -Message $msg -Prefix 'Driver scan started |'
+        if ($null -ne $scanStarted) {
+            $script:DriverScanActionId = [Guid]::NewGuid().ToString()
+            $script:DriverScanAt = $ts
+            [void]$events.Add((New-AMREvent -Kind 'drivers.scan' -Area 'Driver Center' -Status 'started' -At $ts -ActionId ([string]$script:DriverScanActionId) -Detail ([ordered]@{ devices = ConvertTo-AMRInt -Text ([string]$scanStarted['Devices']) -Default 0 })))
+            continue
+        }
+        $scanFinished = ConvertTo-AMRFieldMap -Message $msg -Prefix 'Driver scan finished |'
+        if ($null -ne $scanFinished) {
+            $seconds = ConvertTo-AMRInt -Text ([string]$scanFinished['DurationSeconds'])
+            $duration = -1
+            if ($seconds -ge 0) { $duration = [int]($seconds * 1000) }
+            $errorCount = ConvertTo-AMRInt -Text ([string]$scanFinished['Errors']) -Default 0
+            $status = 'succeeded'
+            if ($errorCount -gt 0) { $status = 'partial' }
+            $actionId = [string]$script:DriverScanActionId
+            if ([string]::IsNullOrWhiteSpace($actionId)) { $actionId = [Guid]::NewGuid().ToString() }
+            [void]$events.Add((New-AMREvent -Kind 'drivers.scan' -Area 'Driver Center' -Status $status -At $ts -DurationMs $duration -ItemCount (ConvertTo-AMRInt -Text ([string]$scanFinished['Drivers']) -Default 0) -ActionId $actionId -Detail ([ordered]@{ devices = ConvertTo-AMRInt -Text ([string]$scanFinished['Devices']) -Default 0; drivers = ConvertTo-AMRInt -Text ([string]$scanFinished['Drivers']) -Default 0; outdated = ConvertTo-AMRInt -Text ([string]$scanFinished['Outdated']) -Default 0; errors = $errorCount })))
+            $script:DriverScanActionId = $null
+            continue
+        }
+        $driverInstall = ConvertTo-AMRFieldMap -Message $msg -Prefix 'Driver install |'
+        if ($null -ne $driverInstall) {
+            $seconds = ConvertTo-AMRInt -Text ([string]$driverInstall['DurationSeconds'])
+            $duration = -1
+            if ($seconds -ge 0) { $duration = [int]($seconds * 1000) }
+            $result = [string]$driverInstall['Result']
+            $status = ConvertTo-AMREventStatus -Text $result
+            $errText = ''
+            if ($status -ne 'succeeded') { $errText = 'result ' + $result }
+            [void]$events.Add((New-AMREvent -Kind 'drivers.install' -Area 'Driver Center' -Status $status -At $ts -Target ([string]$driverInstall['Device']) -DurationMs $duration -ErrorCode $(if ($status -eq 'succeeded') { '' } else { 'driver_install_failed' }) -ErrorMessage $errText -Detail ([ordered]@{ from = [string]$driverInstall['From']; to = [string]$driverInstall['To']; method = [string]$driverInstall['Method']; result = $result; rebootRequired = [string]$driverInstall['Reboot'] })))
+            continue
+        }
+        $driverRollback = ConvertTo-AMRFieldMap -Message $msg -Prefix 'Driver rollback |'
+        if ($null -ne $driverRollback) {
+            $seconds = ConvertTo-AMRInt -Text ([string]$driverRollback['DurationSeconds'])
+            $duration = -1
+            if ($seconds -ge 0) { $duration = [int]($seconds * 1000) }
+            $result = [string]$driverRollback['Result']
+            $status = ConvertTo-AMREventStatus -Text $result
+            [void]$events.Add((New-AMREvent -Kind 'drivers.rollback' -Area 'Driver Center' -Status $status -At $ts -Target ([string]$driverRollback['Device']) -DurationMs $duration -ErrorCode $(if ($status -eq 'succeeded') { '' } else { 'driver_rollback_failed' }) -Detail ([ordered]@{ to = [string]$driverRollback['To']; result = $result })))
+            continue
+        }
+
+        # Downloads, exports, settings and buttons.
+        $download = ConvertTo-AMRFieldMap -Message $msg -Prefix 'Download |'
+        if ($null -ne $download) {
+            $seconds = ConvertTo-AMRInt -Text ([string]$download['DurationSeconds'])
+            $duration = -1
+            if ($seconds -ge 0) { $duration = [int]($seconds * 1000) }
+            $result = [string]$download['Result']
+            $status = ConvertTo-AMREventStatus -Text $result
+            [void]$events.Add((New-AMREvent -Kind 'download.file' -Area 'Software' -Status $status -At $ts -Target ([string]$download['Name']) -DurationMs $duration -SizeBytes (ConvertTo-AMRInt -Text ([string]$download['Bytes']) -Default 0) -ErrorCode $(if ($status -eq 'succeeded') { '' } else { 'download_failed' }) -Detail ([ordered]@{ kind = [string]$download['Kind']; result = $result })))
+            continue
+        }
+        $export = ConvertTo-AMRFieldMap -Message $msg -Prefix 'Export |'
+        if ($null -ne $export) {
+            $result = [string]$export['Result']
+            $status = ConvertTo-AMREventStatus -Text $result
+            [void]$events.Add((New-AMREvent -Kind 'export.file' -Area 'System' -Status $status -At $ts -Target ([string]$export['Name']) -ItemCount (ConvertTo-AMRInt -Text ([string]$export['Rows']) -Default 0) -SizeBytes (ConvertTo-AMRInt -Text ([string]$export['Bytes']) -Default 0) -Detail ([ordered]@{ format = [string]$export['Kind']; result = $result })))
+            continue
+        }
+        $setting = ConvertTo-AMRFieldMap -Message $msg -Prefix 'Setting changed |'
+        if ($null -ne $setting) {
+            [void]$events.Add((New-AMREvent -Kind 'settings.change' -Area 'Settings' -Status 'succeeded' -At $ts -Target ([string]$setting['Key']) -Detail ([ordered]@{ from = [string]$setting['From']; to = [string]$setting['To'] })))
+            continue
+        }
+        $button = ConvertTo-AMRFieldMap -Message $msg -Prefix 'Button |'
+        if ($null -ne $button) {
+            [void]$events.Add((New-AMREvent -Kind 'ui.button' -Area 'UI' -Status 'succeeded' -At $ts -Target ([string]$button['Name']) -Detail ([ordered]@{ tab = [string]$button['Tab']; controlId = [string]$button['Kind'] })))
             continue
         }
 
@@ -418,7 +620,11 @@ function ConvertTo-AMREvents {
             if ($normalized.Length -gt 160) { $normalized = $normalized.Substring(0, 160) }
             $key = $area + '|' + $level + '|' + $normalized
             if (-not $errors.ContainsKey($key)) {
-                $errors[$key] = [pscustomobject]@{ Area = $area; Level = $level; Text = $normalized; Count = 0; First = $ts; Last = $ts }
+                # v2: the stored message is the raw line with its numbers intact; the normalized form is the
+                # dedupe signature only. v1 stored the masked text and lost every number in it.
+                $rawText = $msg
+                if ($rawText.Length -gt 2000) { $rawText = $rawText.Substring(0, 2000) }
+                $errors[$key] = [pscustomobject]@{ Area = $area; Level = $level; Text = $normalized; Raw = $rawText; Count = 0; First = $ts; Last = $ts }
             }
             $entry = $errors[$key]
             $entry.Count = $entry.Count + 1
@@ -475,12 +681,13 @@ function ConvertTo-AMREvents {
         $entry = $errors[$key]
         $status = 'failed'
         if ($entry.Level -eq 'WARNING') { $status = 'partial' }
-        [void]$events.Add((New-AMREvent -Kind 'log.error' -Area $entry.Area -Status $status -At $entry.Last -Target $entry.Area -Detail ([ordered]@{ level = $entry.Level; repeatCount = $entry.Count; firstAt = $entry.First; message = $entry.Text })))
+        [void]$events.Add((New-AMREvent -Kind 'log.error' -Area $entry.Area -Status $status -At $entry.Last -Target $entry.Area -Detail ([ordered]@{ level = $entry.Level; repeatCount = $entry.Count; firstAt = $entry.First; message = $entry.Raw; signature = $entry.Text })))
         $emitted = $emitted + 1
     }
 
     # Session summary: the one event that makes the rest auditable, including what was filtered out.
     # A session with no SESSION END (killed, crashed) still gets a summary, stamped at its start.
+    $script:LastSessionEndAt = $sessionEndAt
     $summaryAt = $sessionEndAt
     if ([string]::IsNullOrWhiteSpace([string]$summaryAt)) { $summaryAt = $sessionStartAt }
     if ([string]::IsNullOrWhiteSpace([string]$summaryAt)) { $summaryAt = [DateTime]::UtcNow.ToString('o') }
@@ -492,7 +699,7 @@ function ConvertTo-AMREvents {
         distinctErrorMessages = $errors.Count
         tweakRecords = $tweaks.Count
         tabSwitches = $tabs.Count
-        downloads = $downloads.Count
+        downloads = @($events | Where-Object { $_.kind -eq 'download.file' }).Count
         emittedEvents = $events.Count + 1
         filteredOut = [Math]::Max(0, $counts.Lines - ($events.Count + 1))
     })))
@@ -580,6 +787,63 @@ function Add-AMREventsToQueue {
     return $path
 }
 
+function Get-AMREventsFailureDetail {
+    # A rejected upload must say why. The status code and the Worker's own error body go into the log,
+    # so a stuck batch is diagnosable from the machine without guessing.
+    param($ErrorRecord)
+    $status = 0
+    $body = ''
+    try {
+        $response = $ErrorRecord.Exception.Response
+        if ($null -ne $response) {
+            try { $status = [int]$response.StatusCode } catch {}
+            try {
+                $content = $null
+                if ($response.PSObject.Properties['Content']) { $content = $response.Content }
+                if ($null -ne $content -and $content.PSObject.Methods['ReadAsStringAsync']) {
+                    $body = [string]$content.ReadAsStringAsync().GetAwaiter().GetResult()
+                } elseif ($response.PSObject.Methods['GetResponseStream']) {
+                    $stream = $response.GetResponseStream()
+                    if ($null -ne $stream) {
+                        $reader = New-Object System.IO.StreamReader($stream)
+                        try { $body = $reader.ReadToEnd() } finally { $reader.Dispose() }
+                    }
+                }
+            } catch {}
+        }
+    } catch {}
+    if ([string]::IsNullOrWhiteSpace($body)) {
+        try {
+            $details = $ErrorRecord.ErrorDetails
+            if ($null -ne $details -and -not [string]::IsNullOrWhiteSpace([string]$details.Message)) { $body = [string]$details.Message }
+        } catch {}
+    }
+    $body = ([string]$body).Trim()
+    if ($body.Length -gt 300) { $body = $body.Substring(0, 300) }
+    $body = ($body -replace '\s+', ' ')
+    return [pscustomobject]@{ Status = $status; Body = $body }
+}
+
+function Save-AMREventsAttempt {
+    # Attempts are kept next to the queued batch so a batch that keeps failing is visibly stuck
+    # instead of quietly waiting forever.
+    param([string]$Path, [int]$Status, [string]$ErrorText)
+    $metaPath = $Path + '.attempt.json'
+    $attempts = 0
+    if (Test-Path -LiteralPath $metaPath -PathType Leaf) {
+        try { $attempts = [int](Get-Content -LiteralPath $metaPath -Raw -Encoding UTF8 | ConvertFrom-Json).attempts } catch { $attempts = 0 }
+    }
+    $attempts = $attempts + 1
+    $meta = [ordered]@{
+        attempts = $attempts
+        lastAttemptAtUtc = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
+        lastStatus = $Status
+        lastError = $ErrorText
+    }
+    try { [System.IO.File]::WriteAllText($metaPath, ($meta | ConvertTo-Json -Compress), (New-Object System.Text.UTF8Encoding($false))) } catch {}
+    return [pscustomobject]$meta
+}
+
 function Send-AMREventsQueue {
     # Never throws. A transport failure stops the run and leaves everything queued for next time.
     param([string]$Endpoint, $State)
@@ -591,6 +855,7 @@ function Send-AMREventsQueue {
             if ($reason) {
                 $rejected = $file.FullName -replace '\.json$', '.rejected'
                 Move-Item -LiteralPath $file.FullName -Destination $rejected -Force
+                Remove-Item -LiteralPath ($file.FullName + '.attempt.json') -Force -ErrorAction SilentlyContinue
                 $State.rejectedBatches = $State.rejectedBatches + 1
                 Save-AMREventsDropped -State $State
                 Write-AMREventsLog ('Queued batch refused locally: ' + $reason)
@@ -605,16 +870,26 @@ function Send-AMREventsQueue {
             $result = Invoke-RestMethod -Method Post -Uri $Endpoint -Body $bytes -ContentType 'application/json; charset=utf-8' -TimeoutSec 15 -ErrorAction Stop
             if ($result -and $result.ok -eq $true) {
                 $State.sentEvents = $State.sentEvents + [int]$result.accepted
+                Write-AMREventsLog ('Uploaded {0} event(s) in batch {1}.' -f [int]$result.accepted, $file.Name)
                 if ([int]$result.rejected -gt 0) {
                     Write-AMREventsLog ('Server stored the batch but rejected {0} event(s): {1}' -f [int]$result.rejected, $file.Name)
                 }
-                Remove-Item -LiteralPath $file.FullName -Force -ErrorAction SilentlyContinue
+                Remove-Item -LiteralPath $file.FullName, ($file.FullName + '.attempt.json') -Force -ErrorAction SilentlyContinue
             } else {
-                Write-AMREventsLog ('Server did not accept the batch and it stays queued: ' + $file.Name)
+                $attempt = Save-AMREventsAttempt -Path $file.FullName -Status 0 -ErrorText 'server did not report ok'
+                Write-AMREventsLog ('Server did not accept the batch (attempt {0}) and it stays queued: {1}' -f $attempt.attempts, $file.Name)
                 break
             }
         } catch {
-            Write-AMREventsLog ('Upload deferred; the batch stays queued: ' + $_.Exception.Message)
+            $failure = Get-AMREventsFailureDetail -ErrorRecord $_
+            $attempt = Save-AMREventsAttempt -Path $file.FullName -Status $failure.Status -ErrorText $failure.Body
+            $detail = ''
+            if ($failure.Status -gt 0) { $detail = ' HTTP ' + $failure.Status + '.' }
+            if ($failure.Body) { $detail = $detail + ' ' + $failure.Body }
+            Write-AMREventsLog ('Upload deferred (attempt {0}); the batch stays queued: {1}{2}' -f $attempt.attempts, $file.Name, $detail)
+            if ($attempt.attempts -eq 3) {
+                Write-AMREventsLog ('A queued batch has failed three times and is stuck until it succeeds or is inspected: ' + $file.Name)
+            }
             break
         }
     }
@@ -638,6 +913,17 @@ try {
     $install = Get-AMREventsInstall
     $state = Read-AMREventsState
     $script:WatchingSinceUtc = [DateTime]::UtcNow.ToString('o')
+
+    # Drain anything left from a previous run first. v1 only uploaded after a new session, so a batch that
+    # failed once waited for the next launch that actually opened the utility.
+    try {
+        $queued = @(Get-ChildItem -LiteralPath $script:QueueDir -Filter '*.json' -File -ErrorAction SilentlyContinue)
+        if ($queued.Count -gt 0) {
+            Send-AMREventsQueue -Endpoint (Resolve-AMREventsEndpoint -FileUrl $NeonEndpointFileUrl) -State $state
+        }
+    } catch {
+        Write-AMREventsLog ('Queue drain skipped this run: ' + $_.Exception.Message)
+    }
 
     $start = $null
     if ($Mode -eq 'watch') {
@@ -665,14 +951,26 @@ try {
     $events = @(ConvertTo-AMREvents -Lines $lines)
     if ($events.Count -eq 0) { Write-AMREventsLog 'Filter produced no events; nothing to send.'; exit 0 }
 
+    # The launch id the collector already wrote for this run, so a session and its launch share one id.
+    $launchId = ''
+    try {
+        $localRecordPath = Join-Path $TelemetryRoot 'User count.json'
+        if (Test-Path -LiteralPath $localRecordPath -PathType Leaf) {
+            $localRecord = Get-Content -LiteralPath $localRecordPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            $parsedLaunch = [Guid]::Empty
+            if ([Guid]::TryParse([string]$localRecord.launchId, [ref]$parsedLaunch)) { $launchId = [string]$localRecord.launchId }
+        }
+    } catch {}
     $payload = [ordered]@{
         installId = $install.InstallId
         installSecret = $install.InstallSecret
-        consent = [ordered]@{ deviceDiagnostics = $true; consentedAtUtc = [string]$consent.consentedAtUtc }
+        consent = [ordered]@{ deviceDiagnostics = $true; consentedAtUtc = (ConvertTo-AMRIsoTime -Value $consent.consentedAtUtc) }
         launcherVersion = $LauncherVersion
         session = [ordered]@{
             sessionId = $start.SessionId
             startedAt = (ConvertTo-AMRUtcStamp -Text $start.StartedLocal.ToString('yyyy-MM-dd HH:mm:ss.fff'))
+            endedAt = $(if ([string]::IsNullOrWhiteSpace([string]$script:LastSessionEndAt)) { $null } else { [string]$script:LastSessionEndAt })
+            exitCode = $null
         }
         batch = [ordered]@{
             batchId = [Guid]::NewGuid().ToString()
@@ -682,6 +980,7 @@ try {
         }
         events = $events
     }
+    if ($launchId) { $payload.launchId = $launchId }
 
     $state.nextBatchSeq = [int]$state.nextBatchSeq + 1
     $state.sessionsSeen = [int]$state.sessionsSeen + 1

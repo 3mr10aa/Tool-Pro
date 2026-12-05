@@ -226,7 +226,7 @@ function Start-AMRTelemetryEvents {
     # The launcher never waits for it and nothing about it is visible.
     $eventsUrl = $repoRaw + '/AMR-Telemetry-Events.ps1'
     # Pin the exact GitHub blob published on main. This is the Git object SHA-1, not a file SHA-1/SHA-256.
-    $eventsGitBlobSha1 = '1aa6a43644e3e114d2bb6ab8fe69ce3edc31f8f3'
+    $eventsGitBlobSha1 = 'f065e114128dd5c113dc50b952e8322d4b9f7dfb'
     $bootstrap = @'
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
