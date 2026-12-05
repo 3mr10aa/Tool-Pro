@@ -49380,101 +49380,411 @@ function Execute-SmartMultiTierInstallAsync {
 
 # --- SAFE SOFTWARE UNINSTALL ENGINE ---
 function Show-AMRUninstallChoice {
+    # S2a (Amr 02:31, direction C): the uninstall choice now uses the same dialog plate as the rest of the
+    # program. Every colour is a palette key resolved through New-AMRGlassBrush, so dark and light are exact;
+    # both outcomes are still one click; Esc returns 'Cancel'; and the window sizes to its content - width from
+    # the longest application name, height from the rows, with the application list capped at four rows.
     param([string[]]$ApplicationNames)
 
-    $dialog = New-Object System.Windows.Window
-    $dialog.Title = 'AMR | Uninstall Options'
-    $dialog.Owner = $script:Window
-    $dialog.WindowStartupLocation = 'CenterOwner'
-    $dialog.SizeToContent = 'WidthAndHeight'
-    $dialog.MinWidth = 500
-    $dialog.MaxWidth = 620
-    $dialog.ResizeMode = 'NoResize'
-    $dialog.Background = $(Get-AMRDeckBrush('#18181B'))
-    $dialog.Foreground = [System.Windows.Media.Brushes]::White
-    $dialog.ShowInTaskbar = $false
+    $names = @($ApplicationNames | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } | ForEach-Object { [string]$_ })
+    if ($names.Count -eq 0) { $names = @('Selected application') }
+    if ($names.Count -eq 1) { $countText = '1 application selected' } else { $countText = ('{0} applications selected' -f $names.Count) }
+    $noteText = 'Win32 cleanup is controlled by the vendor uninstaller; AMR cannot guarantee its data behavior. AppX Keep Data requests data preservation where supported. Portable apps are removed as exact folders after a separate confirmation. AMR performs no extra registry or folder cleanup.'
+    $bullet = [string][char]0x2022
 
-    $root = New-Object System.Windows.Controls.StackPanel
-    $root.Margin = '20'
-    $heading = New-Object System.Windows.Controls.TextBlock
-    $heading.Text = 'Choose how AMR should remove the selected app(s)'
-    $heading.FontSize = 17; $heading.FontWeight = 'Bold'; $heading.Foreground = [System.Windows.Media.Brushes]::White
-    $root.Children.Add($heading) | Out-Null
-    $names = New-Object System.Windows.Controls.TextBlock
-    $names.Text = ($ApplicationNames | ForEach-Object { '• ' + $_ }) -join "`n"
-    $names.Margin = '0,8,0,12'; $names.Foreground = $(Get-AMRDeckBrush('#A1A1AA'))
-    $names.TextWrapping = 'Wrap'; $names.MaxHeight = 90
-    $root.Children.Add($names) | Out-Null
+    # Palette keys only. New-AMRGlassBrush resolves each of them for the theme that is live when the dialog
+    # opens, the same way every other dialog in the program resolves its colours.
+    $inkPrimary = New-AMRGlassBrush '#E2E8F0'
+    $inkSecondary = New-AMRGlassBrush '#9AA5BA'
+    $accent = New-AMRGlassBrush '#B89A62'
+    $accentInk = New-AMRGlassBrush '#D9BD8B'
+    $hoverFill = New-AMRGlassBrush '#35506B'
+    $accentPressed = New-AMRGlassBrush '#A8884F'
+    $dangerFill = New-AMRGlassBrush '#DC2626'
+    $dangerEdge = New-AMRGlassBrush '#F87171'
+    $caution = New-AMRGlassBrush '#FBBF24'
+    $cardTop = New-AMRGlassBrush '#263646'
+    $cardBottom = New-AMRGlassBrush '#1B2531'
 
-    # Use a restrained, static button template so WPF's default theme does not
-    # apply the overly bright hover/focus animation to these destructive choices.
-    function New-AMRUninstallButtonStyle {
-        param([string]$HoverColor, [string]$PressedColor, [string]$BorderColor = '#465365', [string]$HoverBorderColor = '#718096')
-        $styleXaml = @"
-<Style xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" TargetType="{x:Type Button}" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
-  <Setter Property="BorderThickness" Value="1"/>
-  <Setter Property="BorderBrush" Value="$BorderColor"/>
-  <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
-  <Setter Property="Template">
-    <Setter.Value>
-      <ControlTemplate TargetType="{x:Type Button}">
-        <Border x:Name="ButtonBorder" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="7" SnapsToDevicePixels="True">
-          <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" Margin="8,2" RecognizesAccessKey="True"/>
-        </Border>
-        <ControlTemplate.Triggers>
-          <Trigger Property="IsMouseOver" Value="True">
-            <Setter TargetName="ButtonBorder" Property="Background" Value="$HoverColor"/>
-            <Setter TargetName="ButtonBorder" Property="BorderBrush" Value="$HoverBorderColor"/>
-          </Trigger>
-          <Trigger Property="IsPressed" Value="True">
-            <Setter TargetName="ButtonBorder" Property="Background" Value="$PressedColor"/>
-          </Trigger>
-          <Trigger Property="IsEnabled" Value="False">
-            <Setter TargetName="ButtonBorder" Property="Opacity" Value="0.55"/>
-          </Trigger>
-        </ControlTemplate.Triggers>
-      </ControlTemplate>
-    </Setter.Value>
-  </Setter>
-</Style>
+    # A palette colour carrying an alpha, so an edge or a wash can sit on the plate without inventing a hue.
+    function New-AMRUninstallTint {
+        param([System.Windows.Media.Brush]$Brush,[int]$Alpha)
+        $c = [System.Windows.Media.Color]$Brush.Color
+        $c.A = [byte]$Alpha
+        $tint = New-Object System.Windows.Media.SolidColorBrush -ArgumentList $c
+        try { $tint.Freeze() } catch {}
+        return $tint
+    }
+
+    # One flat face for every control in this dialog: a rounded Border carrying the template's own background
+    # and edge, so WPF's default button chrome never appears. No colour literals live in the template.
+    function New-AMRUninstallFlatTemplate {
+        param([int]$Radius = 7,[string]$Align = 'Center')
+        $xaml = @"
+<ControlTemplate TargetType="{x:Type Button}" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+  <Border CornerRadius="$Radius" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" Padding="{TemplateBinding Padding}" SnapsToDevicePixels="True">
+    <ContentPresenter HorizontalAlignment="$Align" VerticalAlignment="Center"/>
+  </Border>
+</ControlTemplate>
 "@
-        return [Windows.Markup.XamlReader]::Parse($styleXaml)
+        return [Windows.Markup.XamlReader]::Parse($xaml)
+    }
+
+    # The lift is a RenderTransform animation on the program's own hover timing (220 ms, CubicEase). Nothing is
+    # re-measured: only the transform and the brushes change. A scriptblock, not a function, so the row
+    # handlers below can reach it from inside their closures.
+    $rowLift = {
+        param($Row,[double]$To,[int]$Ms)
+        try {
+            $tt = $Row.RenderTransform
+            if (-not ($tt -is [System.Windows.Media.TranslateTransform])) { return }
+            $anim = New-Object System.Windows.Media.Animation.DoubleAnimation
+            $anim.To = $To
+            $anim.Duration = [TimeSpan]::FromMilliseconds($Ms)
+            $ease = New-Object System.Windows.Media.Animation.CubicEase
+            $ease.EasingMode = 'EaseOut'
+            $anim.EasingFunction = $ease
+            $tt.BeginAnimation([System.Windows.Media.TranslateTransform]::YProperty, $anim)
+        } catch {}
     }
 
     $result = @{ Choice = 'Cancel' }
-    $preserve = New-Object System.Windows.Controls.Button
-    $preserve.Content = 'Uninstall — keep app data where the native method supports it'
-    $preserve.Height = 40; $preserve.Margin = '0,0,0,8'; $preserve.Padding = '12,8'
-    $preserve.Background = $(Get-AMRDeckBrush('#293B50'))
-    $preserve.Foreground = [System.Windows.Media.Brushes]::White; $preserve.FontWeight = 'SemiBold'
-    $preserve.Cursor = [System.Windows.Input.Cursors]::Hand
-    $preserve.Style = New-AMRUninstallButtonStyle -HoverColor '#354B63' -PressedColor '#1D2B3B'
-    $preserve.Add_Click({ $result.Choice = 'UninstallOnly'; $dialog.Close() }.GetNewClosure())
-    $root.Children.Add($preserve) | Out-Null
 
-    $complete = New-Object System.Windows.Controls.Button
-    $complete.Content = 'Complete — run native uninstaller (no AMR extra cleanup)'
-    $complete.Height = 40; $complete.Margin = '0,0,0,8'; $complete.Padding = '12,8'
-    $complete.Background = $(Get-AMRDeckBrush('#B94A52'))
-    $complete.Foreground = [System.Windows.Media.Brushes]::White; $complete.FontWeight = 'SemiBold'
-    $complete.Cursor = [System.Windows.Input.Cursors]::Hand
-    $complete.Style = New-AMRUninstallButtonStyle -HoverColor '#C65A62' -PressedColor '#963842' -BorderColor '#D9777E' -HoverBorderColor '#E58B91'
-    $complete.Add_Click({ $result.Choice = 'Complete'; $dialog.Close() }.GetNewClosure())
-    $root.Children.Add($complete) | Out-Null
+    $dialog = New-Object System.Windows.Window
+    $dialog.Title = 'AMR | Uninstall Options'
+    $dialog.WindowStyle = 'None'
+    $dialog.ResizeMode = 'NoResize'
+    $dialog.ShowInTaskbar = $false
+    $dialog.SizeToContent = 'Height'
+    $dialog.WindowStartupLocation = 'CenterScreen'
+    $dialog.UseLayoutRounding = $true
+    $dialog.SnapsToDevicePixels = $true
+    $dialog.Foreground = $inkPrimary
+    try { if ($script:Window -and $script:Window.IsVisible) { $dialog.Owner = $script:Window; $dialog.WindowStartupLocation = 'CenterOwner' } } catch {}
 
-    $note = New-Object System.Windows.Controls.TextBlock
-    $note.Text = 'Win32 cleanup is controlled by the vendor uninstaller; AMR cannot guarantee its data behavior. AppX Keep Data requests data preservation where supported. Portable apps are removed as exact folders after a separate confirmation. AMR performs no extra registry or folder cleanup.'
-    $note.TextWrapping = 'Wrap'; $note.Foreground = $(Get-AMRDeckBrush('#FBBF24')); $note.Margin = '0,4,0,10'
-    $root.Children.Add($note) | Out-Null
+    # Same rendering fallback the plate itself uses: transparency only on a tier that can draw it, otherwise the
+    # opaque plate on a solid window, so this dialog can never come up as an invisible sheet.
+    $glassTier = $false
+    try { $glassTier = (([int]([System.Windows.Media.RenderCapability]::Tier -shr 16)) -ge 2) } catch { $glassTier = $false }
+    if ($glassTier) {
+        $dialog.AllowsTransparency = $true
+        $dialog.Background = [System.Windows.Media.Brushes]::Transparent
+    } else {
+        $dialog.AllowsTransparency = $false
+        $dialog.Background = New-AMRGlassBrush '#FF141B27'
+    }
+    $workHeight = 700
+    try { $workHeight = [double][System.Windows.SystemParameters]::WorkArea.Height } catch {}
+    $dialog.MaxHeight = [math]::Max(320, [math]::Floor($workHeight * 0.85))
+
+    # Width from the content: the longest application name or the longer row subtitle, whichever needs more, then
+    # clamped, so a one-app uninstall is a short dialog and a long name still has room.
+    $nameWidth = 0.0
+    $subWidth = 0.0
+    try {
+        $inf = [double]::PositiveInfinity
+        $measure = New-Object System.Windows.Controls.TextBlock
+        $measure.FontFamily = New-Object System.Windows.Media.FontFamily -ArgumentList 'Segoe UI'
+        $measure.FontSize = 10.5
+        foreach ($n in $names) {
+            $measure.Text = ($bullet + ' ' + $n)
+            $measure.Measure((New-Object System.Windows.Size -ArgumentList $inf,$inf))
+            if ([double]$measure.DesiredSize.Width -gt $nameWidth) { $nameWidth = [double]$measure.DesiredSize.Width }
+        }
+        $measure.FontSize = 10
+        foreach ($subLine in @('Uninstall the app, keep its data where the native method supports it.','Run the native uninstaller with no AMR extra cleanup.')) {
+            $measure.Text = [string]$subLine
+            $measure.Measure((New-Object System.Windows.Size -ArgumentList $inf,$inf))
+            if ([double]$measure.DesiredSize.Width -gt $subWidth) { $subWidth = [double]$measure.DesiredSize.Width }
+        }
+    } catch {}
+    $dialog.Width = [double][math]::Min(620, [math]::Max(500, [math]::Ceiling([math]::Max($nameWidth + 92, $subWidth + 136))))
+
+    $plate = New-Object System.Windows.Controls.Border
+    $plate.CornerRadius = New-Object System.Windows.CornerRadius -ArgumentList 14
+    $plate.BorderThickness = New-Object System.Windows.Thickness -ArgumentList 0
+    if ($glassTier) { $plate.Background = New-AMRGlassDialogPlate } else { $plate.Background = New-AMRGlassDialogPlate -Opaque }
+    $plate.Padding = '22,16,22,16'
+
+    $stack = New-Object System.Windows.Controls.StackPanel
+
+    # Header: eyebrow, AMR | Uninstall Options, the count, and the close button. The header is the drag handle.
+    $head = New-Object System.Windows.Controls.StackPanel
+    $head.Background = [System.Windows.Media.Brushes]::Transparent
+    $head.Cursor = [System.Windows.Input.Cursors]::SizeAll
+    $head.Margin = '0,0,0,12'
+    $eyebrow = New-Object System.Windows.Controls.TextBlock
+    $eyebrow.Text = 'UNINSTALL'
+    $eyebrow.FontSize = 9
+    $eyebrow.FontWeight = 'Bold'
+    $eyebrow.Foreground = $accentInk
+    $eyebrow.Margin = '0,0,0,3'
+    [void]$head.Children.Add($eyebrow)
+
+    $titleRow = New-Object System.Windows.Controls.Grid
+    $tc0 = New-Object System.Windows.Controls.ColumnDefinition
+    $tc0.Width = New-Object System.Windows.GridLength -ArgumentList 1,([System.Windows.GridUnitType]::Star)
+    $tc1 = New-Object System.Windows.Controls.ColumnDefinition
+    $tc1.Width = [System.Windows.GridLength]::Auto
+    [void]$titleRow.ColumnDefinitions.Add($tc0)
+    [void]$titleRow.ColumnDefinitions.Add($tc1)
+
+    $titleStack = New-Object System.Windows.Controls.StackPanel
+    $titleStack.Orientation = 'Horizontal'
+    $brand = New-Object System.Windows.Controls.TextBlock
+    $brand.Text = 'AMR'; $brand.FontSize = 15; $brand.FontWeight = 'Bold'; $brand.Foreground = $inkPrimary; $brand.VerticalAlignment = 'Center'
+    $sep = New-Object System.Windows.Controls.TextBlock
+    $sep.Text = '|'; $sep.FontSize = 15; $sep.Foreground = $inkSecondary; $sep.Margin = '8,0,8,0'; $sep.VerticalAlignment = 'Center'
+    $headTitle = New-Object System.Windows.Controls.TextBlock
+    $headTitle.Text = 'Uninstall Options'; $headTitle.FontSize = 15; $headTitle.FontWeight = 'SemiBold'; $headTitle.Foreground = $inkPrimary; $headTitle.VerticalAlignment = 'Center'
+    [void]$titleStack.Children.Add($brand)
+    [void]$titleStack.Children.Add($sep)
+    [void]$titleStack.Children.Add($headTitle)
+    [System.Windows.Controls.Grid]::SetColumn($titleStack,0)
+    [void]$titleRow.Children.Add($titleStack)
+
+    $close = New-Object System.Windows.Controls.Button
+    $close.Content = [string][char]0x2715
+    $close.Width = 26
+    $close.Height = 26
+    $close.FontSize = 11
+    $close.Foreground = $inkSecondary
+    $close.Background = [System.Windows.Media.Brushes]::Transparent
+    $close.BorderThickness = New-Object System.Windows.Thickness -ArgumentList 0
+    $close.Cursor = [System.Windows.Input.Cursors]::Hand
+    $close.FocusVisualStyle = $null
+    $close.ToolTip = 'Cancel'
+    $close.Padding = '0'
+    $close.Template = New-AMRUninstallFlatTemplate -Radius 7
+    $closeHover = New-AMRUninstallTint $inkSecondary 0x24
+    $close.Add_MouseEnter({ param($s,$e) try { $s.Background = $closeHover } catch {} }.GetNewClosure())
+    $close.Add_MouseLeave({ param($s,$e) try { $s.Background = [System.Windows.Media.Brushes]::Transparent } catch {} })
+    $close.Add_Click({ $result.Choice = 'Cancel'; $dialog.Close() }.GetNewClosure())
+    [System.Windows.Controls.Grid]::SetColumn($close,1)
+    [void]$titleRow.Children.Add($close)
+    [void]$head.Children.Add($titleRow)
+
+    $countLine = New-Object System.Windows.Controls.TextBlock
+    $countLine.Text = $countText
+    $countLine.FontSize = 10
+    $countLine.Foreground = $inkSecondary
+    $countLine.Margin = '0,3,0,0'
+    [void]$head.Children.Add($countLine)
+
+    $head.Add_MouseLeftButtonDown({ param($s,$e) try { $dialog.DragMove() } catch {} })
+
+    # Selected applications: capped at four rows, then it scrolls, so the dialog never grows past the screen.
+    $appBlock = New-Object System.Windows.Controls.Border
+    $appBlock.CornerRadius = New-Object System.Windows.CornerRadius -ArgumentList 10
+    $appBlock.BorderThickness = New-Object System.Windows.Thickness -ArgumentList 1
+    $appBlock.Background = New-AMRUninstallTint $inkSecondary 0x12
+    $appBlock.BorderBrush = New-AMRUninstallTint $inkSecondary 0x2A
+    $appBlock.Padding = '12,8,12,8'
+    $appBlock.Margin = '0,0,0,12'
+    $appScroll = New-Object System.Windows.Controls.ScrollViewer
+    $appScroll.MaxHeight = 68
+    $appScroll.VerticalScrollBarVisibility = 'Auto'
+    $appScroll.HorizontalScrollBarVisibility = 'Disabled'
+    $appNames = New-Object System.Windows.Controls.TextBlock
+    $appNames.Text = (($names | ForEach-Object { $bullet + ' ' + $_ }) -join "`n")
+    $appNames.FontSize = 10.5
+    $appNames.LineHeight = 17
+    $appNames.Foreground = $inkPrimary
+    $appNames.TextWrapping = 'Wrap'
+    $appScroll.Content = $appNames
+    $appBlock.Child = $appScroll
+
+    # The two outcomes: one click each, the row itself is the button, hover lifts it two pixels and takes the edge.
+    $rowTemplate = New-AMRUninstallFlatTemplate -Radius 11 -Align 'Stretch'
+    $rowSpecs = @(
+        @{ Value = 'UninstallOnly'; Title = 'Keep app data'; Sub = 'Uninstall the app, keep its data where the native method supports it.'; Geo = 'M8,1.6 L13.4,3.8 V8.2 C13.4,11.3 11.1,13.9 8,14.6 C4.9,13.9 2.6,11.3 2.6,8.2 V3.8 Z'; Hue = $accent; Danger = $false },
+        @{ Value = 'Complete'; Title = 'Complete removal'; Sub = 'Run the native uninstaller with no AMR extra cleanup.'; Geo = 'M2.8,4.2 H13.2 M6.2,4.2 V2.4 H9.8 V4.2 M4.4,4.2 L5.1,13.9 H10.9 L11.6,4.2 M6.8,6.6 V11.8 M9.2,6.6 V11.8'; Hue = $dangerEdge; Danger = $true }
+    )
+    $rowButtons = @()
+    foreach ($spec in $rowSpecs) {
+        $row = New-Object System.Windows.Controls.Button
+        $row.Tag = [string]$spec.Value
+        $row.Cursor = [System.Windows.Input.Cursors]::Hand
+        $row.FocusVisualStyle = $null
+        $row.BorderThickness = New-Object System.Windows.Thickness -ArgumentList 1
+        $row.HorizontalContentAlignment = 'Stretch'
+        $row.Template = $rowTemplate
+        $row.Margin = '0,0,0,10'
+        $row.Padding = '0'
+        $row.RenderTransform = New-Object System.Windows.Media.TranslateTransform -ArgumentList 0,0
+        $baseBg = New-Object System.Windows.Media.LinearGradientBrush
+        $baseBg.StartPoint = New-Object System.Windows.Point -ArgumentList 0,0
+        $baseBg.EndPoint = New-Object System.Windows.Point -ArgumentList 0,1
+        [void]$baseBg.GradientStops.Add((New-Object System.Windows.Media.GradientStop -ArgumentList $cardTop.Color,0.0))
+        [void]$baseBg.GradientStops.Add((New-Object System.Windows.Media.GradientStop -ArgumentList $cardBottom.Color,1.0))
+        $baseEdge = New-AMRUninstallTint $inkSecondary 0x3C
+        $hoverEdge = $spec.Hue
+        if ($spec.Danger) {
+            $hoverBg = New-AMRUninstallTint $dangerFill 0x3A
+            $pressBg = New-AMRUninstallTint $dangerFill 0x5A
+        } else {
+            $hoverBg = $hoverFill
+            $pressBg = New-AMRUninstallTint $accentPressed 0x66
+        }
+        $row.Background = $baseBg
+        $row.BorderBrush = $baseEdge
+
+        $g = New-Object System.Windows.Controls.Grid
+        $g.Margin = '14,12,14,12'
+        $c0 = New-Object System.Windows.Controls.ColumnDefinition
+        $c0.Width = [System.Windows.GridLength]::Auto
+        $c1 = New-Object System.Windows.Controls.ColumnDefinition
+        $c1.Width = New-Object System.Windows.GridLength -ArgumentList 1,([System.Windows.GridUnitType]::Star)
+        $c2 = New-Object System.Windows.Controls.ColumnDefinition
+        $c2.Width = [System.Windows.GridLength]::Auto
+        [void]$g.ColumnDefinitions.Add($c0)
+        [void]$g.ColumnDefinitions.Add($c1)
+        [void]$g.ColumnDefinitions.Add($c2)
+
+        $disc = New-Object System.Windows.Controls.Grid
+        $disc.Width = 32
+        $disc.Height = 32
+        $disc.VerticalAlignment = 'Center'
+        $ell = New-Object System.Windows.Shapes.Ellipse
+        $ell.Fill = New-AMRUninstallTint $spec.Hue 0x2A
+        $ell.Stroke = New-AMRUninstallTint $spec.Hue 0x66
+        $ell.StrokeThickness = 1
+        [void]$disc.Children.Add($ell)
+        $icon = New-Object System.Windows.Shapes.Path
+        $icon.Data = [System.Windows.Media.Geometry]::Parse([string]$spec.Geo)
+        $icon.Stroke = $spec.Hue
+        $icon.StrokeThickness = 1.15
+        $icon.StrokeLineJoin = 'Round'
+        $icon.StrokeStartLineCap = 'Round'
+        $icon.StrokeEndLineCap = 'Round'
+        $icon.Fill = [System.Windows.Media.Brushes]::Transparent
+        $vb = New-Object System.Windows.Controls.Viewbox
+        $vb.Width = 15
+        $vb.Height = 15
+        $vb.Stretch = 'Uniform'
+        $vb.Child = $icon
+        $vb.HorizontalAlignment = 'Center'
+        $vb.VerticalAlignment = 'Center'
+        [void]$disc.Children.Add($vb)
+        [System.Windows.Controls.Grid]::SetColumn($disc,0)
+        [void]$g.Children.Add($disc)
+
+        $textStack = New-Object System.Windows.Controls.StackPanel
+        $textStack.VerticalAlignment = 'Center'
+        $rowTitle = New-Object System.Windows.Controls.TextBlock
+        $rowTitle.Text = [string]$spec.Title
+        $rowTitle.FontSize = 12
+        $rowTitle.FontWeight = 'SemiBold'
+        $rowTitle.Foreground = $inkPrimary
+        $rowSub = New-Object System.Windows.Controls.TextBlock
+        $rowSub.Text = [string]$spec.Sub
+        $rowSub.FontSize = 10
+        $rowSub.Foreground = $inkSecondary
+        $rowSub.TextWrapping = 'Wrap'
+        $rowSub.LineHeight = 14
+        $rowSub.Margin = '0,2,0,0'
+        [void]$textStack.Children.Add($rowTitle)
+        [void]$textStack.Children.Add($rowSub)
+        [System.Windows.Controls.Grid]::SetColumn($textStack,1)
+        [void]$g.Children.Add($textStack)
+
+        $chev = New-Object System.Windows.Controls.TextBlock
+        $chev.Text = [string][char]0x203A
+        $chev.FontSize = 15
+        $chev.Foreground = New-AMRUninstallTint $inkSecondary 0xCC
+        $chev.VerticalAlignment = 'Center'
+        $chev.Margin = '8,0,0,0'
+        [System.Windows.Controls.Grid]::SetColumn($chev,2)
+        [void]$g.Children.Add($chev)
+
+        $row.Content = $g
+        $row.Add_MouseEnter({ param($s,$e) try { $s.Background = $hoverBg; $s.BorderBrush = $hoverEdge; & $rowLift $s -2 220 } catch {} }.GetNewClosure())
+        $row.Add_MouseLeave({ param($s,$e) try { if (-not $s.IsKeyboardFocused) { $s.Background = $baseBg; $s.BorderBrush = $baseEdge }; & $rowLift $s 0 160 } catch {} }.GetNewClosure())
+        $row.Add_PreviewMouseLeftButtonDown({ param($s,$e) try { $s.Background = $pressBg; & $rowLift $s 0 90 } catch {} }.GetNewClosure())
+        $row.Add_PreviewMouseLeftButtonUp({ param($s,$e) try { if ($s.IsMouseOver) { $s.Background = $hoverBg; & $rowLift $s -2 160 } } catch {} }.GetNewClosure())
+        $row.Add_GotKeyboardFocus({ param($s,$e) try { $s.BorderBrush = $hoverEdge } catch {} }.GetNewClosure())
+        $row.Add_LostKeyboardFocus({ param($s,$e) try { if (-not $s.IsMouseOver) { $s.BorderBrush = $baseEdge } } catch {} }.GetNewClosure())
+        $row.Add_Click({ param($s,$e) $result.Choice = [string]$s.Tag; $dialog.Close() }.GetNewClosure())
+        $rowButtons += $row
+    }
+
+    # The caution line, verbatim from the dialog this replaces.
+    $warnBox = New-Object System.Windows.Controls.Border
+    $warnBox.CornerRadius = New-Object System.Windows.CornerRadius -ArgumentList 10
+    $warnBox.BorderThickness = New-Object System.Windows.Thickness -ArgumentList 1
+    $warnBox.Background = New-AMRUninstallTint $caution 0x1F
+    $warnBox.BorderBrush = New-AMRUninstallTint $caution 0x4D
+    $warnBox.Padding = '12,9,12,9'
+    $wg = New-Object System.Windows.Controls.Grid
+    $wc0 = New-Object System.Windows.Controls.ColumnDefinition
+    $wc0.Width = [System.Windows.GridLength]::Auto
+    $wc1 = New-Object System.Windows.Controls.ColumnDefinition
+    $wc1.Width = New-Object System.Windows.GridLength -ArgumentList 1,([System.Windows.GridUnitType]::Star)
+    [void]$wg.ColumnDefinitions.Add($wc0)
+    [void]$wg.ColumnDefinitions.Add($wc1)
+    $wMark = New-Object System.Windows.Controls.TextBlock
+    $wMark.Text = '!'
+    $wMark.FontSize = 10
+    $wMark.FontWeight = 'Bold'
+    $wMark.Foreground = $caution
+    $wMark.Margin = '0,1,8,0'
+    $wMark.VerticalAlignment = 'Top'
+    [System.Windows.Controls.Grid]::SetColumn($wMark,0)
+    [void]$wg.Children.Add($wMark)
+    $wText = New-Object System.Windows.Controls.TextBlock
+    $wText.Text = $noteText
+    $wText.FontSize = 9.6
+    $wText.LineHeight = 14
+    $wText.TextWrapping = 'Wrap'
+    $wText.Foreground = $inkPrimary
+    [System.Windows.Controls.Grid]::SetColumn($wText,1)
+    [void]$wg.Children.Add($wText)
+    $warnBox.Child = $wg
+
+    # Footer: the Esc hint on the left, Cancel as a quiet link on the right.
+    $foot = New-Object System.Windows.Controls.Grid
+    $foot.Margin = '0,14,0,0'
+    $fc0 = New-Object System.Windows.Controls.ColumnDefinition
+    $fc0.Width = New-Object System.Windows.GridLength -ArgumentList 1,([System.Windows.GridUnitType]::Star)
+    $fc1 = New-Object System.Windows.Controls.ColumnDefinition
+    $fc1.Width = [System.Windows.GridLength]::Auto
+    [void]$foot.ColumnDefinitions.Add($fc0)
+    [void]$foot.ColumnDefinitions.Add($fc1)
+    $escHint = New-Object System.Windows.Controls.TextBlock
+    $escHint.Text = 'Esc to cancel'
+    $escHint.FontSize = 9
+    $escHint.Foreground = $inkSecondary
+    $escHint.VerticalAlignment = 'Center'
+    [System.Windows.Controls.Grid]::SetColumn($escHint,0)
+    [void]$foot.Children.Add($escHint)
     $cancel = New-Object System.Windows.Controls.Button
-    $cancel.Content = 'Cancel'; $cancel.HorizontalAlignment = 'Right'; $cancel.Width = 110; $cancel.Height = 34
-    $cancel.Background = $(Get-AMRDeckBrush('#B94A52')); $cancel.Foreground = [System.Windows.Media.Brushes]::White
-    $cancel.BorderBrush = $(Get-AMRDeckBrush('#D9777E'))
+    $cancel.Content = 'Cancel'
+    $cancel.FontSize = 10.5
+    $cancel.FontWeight = 'Medium'
+    $cancel.Foreground = $inkPrimary
+    $cancel.Background = [System.Windows.Media.Brushes]::Transparent
+    $cancel.BorderThickness = New-Object System.Windows.Thickness -ArgumentList 0
+    $cancel.Padding = '10,4,10,4'
     $cancel.Cursor = [System.Windows.Input.Cursors]::Hand
-    $cancel.Style = New-AMRUninstallButtonStyle -HoverColor '#C65A62' -PressedColor '#963842' -BorderColor '#D9777E' -HoverBorderColor '#E58B91'
-    $cancel.Add_Click({ $dialog.Close() })
-    $root.Children.Add($cancel) | Out-Null
-    $dialog.Content = $root
+    $cancel.FocusVisualStyle = $null
+    $cancel.Template = New-AMRUninstallFlatTemplate -Radius 8
+    $cancelHover = New-AMRUninstallTint $inkSecondary 0x1C
+    $cancel.Add_MouseEnter({ param($s,$e) try { $s.Background = $cancelHover } catch {} }.GetNewClosure())
+    $cancel.Add_MouseLeave({ param($s,$e) try { $s.Background = [System.Windows.Media.Brushes]::Transparent } catch {} })
+    $cancel.Add_Click({ $result.Choice = 'Cancel'; $dialog.Close() }.GetNewClosure())
+    [System.Windows.Controls.Grid]::SetColumn($cancel,1)
+    [void]$foot.Children.Add($cancel)
+
+    [void]$stack.Children.Add($head)
+    [void]$stack.Children.Add($appBlock)
+    foreach ($rb in $rowButtons) { [void]$stack.Children.Add($rb) }
+    [void]$stack.Children.Add($warnBox)
+    [void]$stack.Children.Add($foot)
+
+    $plate.Child = $stack
+    $dialog.Content = $plate
+    # Esc is the Cancel button: same result, same close.
+    $dialog.Add_PreviewKeyDown({ param($s,$e) if ($e.Key -eq 'Escape') { $e.Handled = $true; $result.Choice = 'Cancel'; $dialog.Close() } })
     [void]$dialog.ShowDialog()
     return [string]$result.Choice
 }
