@@ -5,6 +5,9 @@
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
+# Measures the open path only. Every stage logs "TIMING | <stage> | +<ms>" to the launcher log, so the
+# startup cost can be read from numbers instead of estimated.
+$script:AMRLaunchClock = [System.Diagnostics.Stopwatch]::StartNew()
 $repoRaw = 'https://raw.githubusercontent.com/3mr10aa/Tool-Pro/main'
 $runtimeRoot = Join-Path $env:LOCALAPPDATA 'AMR-ToolPro\Runtime'
 $installRoot = $runtimeRoot # Legacy fallback until a verified version pointer is available.
@@ -48,6 +51,14 @@ $expected = [ordered]@{
 function Write-AMRLauncherLog {
     param([string]$Message)
     try { Add-Content -LiteralPath $logPath -Value ('[{0}] {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss.fff'), $Message) -Encoding UTF8 } catch {}
+}
+
+function Write-AMRLauncherTiming {
+    param([string]$Stage)
+    try {
+        if (-not $script:AMRLaunchClock) { return }
+        Write-AMRLauncherLog ('TIMING | {0} | +{1:N0} ms' -f $Stage, $script:AMRLaunchClock.Elapsed.TotalMilliseconds)
+    } catch {}
 }
 
 function Get-AMRTelemetryConsent {
@@ -99,7 +110,7 @@ function Start-AMRTelemetryWorker {
     $workerUrl = $repoRaw + '/AMR-Telemetry-Worker.ps1'
     # Pin the exact GitHub blob currently published on main. This is the Git
     # object SHA-1, not a plain-file SHA-1 or SHA-256.
-    $workerGitBlobSha1 = 'fd73508d44bff1be535809bf5b0cb2d82ce103a6'
+    $workerGitBlobSha1 = '65f8ba7e6c9558561c3421f791428364a179500f'
     $bootstrap = @'
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -189,11 +200,11 @@ function Start-AMRTelemetryEvents {
     # The launcher never waits for it and nothing about it is visible.
     $eventsUrl = $repoRaw + '/AMR-Telemetry-Events.ps1'
     # Pin the exact GitHub blob published on main. This is the Git object SHA-1, not a file SHA-1/SHA-256.
-    $eventsGitBlobSha1 = '3bf5aff98e7ffd09fd71c64b2a1dad586721a31c'
+    $eventsGitBlobSha1 = '1aa6a43644e3e114d2bb6ab8fe69ce3edc31f8f3'
     $bootstrap = @'
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-Start-Sleep -Seconds 25
+Start-Sleep -Seconds 40
 $root = __ROOT__
 $eventsUrl = __EVENTSURL__
 $neonEndpointFileUrl = __NEONENDPOINTURL__
@@ -1255,6 +1266,7 @@ namespace AMR {
     Pump-AMRLauncherUI
 
     Write-AMRLauncherLog 'Starting AMR Tool-Pro premium bootstrap.'
+    Write-AMRLauncherTiming 'launcher-start'
     Set-AMRLauncherProgress -Percent 0 -Status 'Getting everything ready for you...' -Detail 'Connecting securely to GitHub...'
     # Telemetry consent is intentionally deferred until after the main app is visible.
     # Nothing related to consent, collection, or networking can delay the app launch.
@@ -1940,6 +1952,7 @@ try {
     [System.IO.File]::WriteAllText($launchBootstrapPath,$launchBootstrap,(New-Object System.Text.UTF8Encoding($false)))
     $quotedBootstrap = '"' + $launchBootstrapPath.Replace('"','""') + '"'
     $arguments = '-NoLogo -NoProfile -ExecutionPolicy Bypass -STA -File ' + $quotedBootstrap
+    Write-AMRLauncherTiming 'runtime-ready'
     Set-AMRLauncherProgress -Percent 94 -Status 'Launching AMR Tool-Pro...' -Detail 'Waiting for the main application window to appear...'
     Write-AMRLauncherLog ('Launching verified app through the elevated icon-cache handoff from ' + $appPath)
     # The main application requires Administrator privileges. Its own bootstrap
@@ -1964,6 +1977,7 @@ try {
     $appPid = 0
     if (-not [int]::TryParse($appPidText,[ref]$appPid) -or $appPid -le 0) { throw 'The elevated launch bootstrap reported an invalid application process ID.' }
     $appProcess = Get-Process -Id $appPid -ErrorAction Stop
+    Write-AMRLauncherTiming 'utility-process-started'
 
     # Detect the actual visible WPF window; do not fake a 100% download indicator.
     $appHandle = [IntPtr]::Zero
@@ -2033,6 +2047,7 @@ try {
     # The last 100% is reserved for the confirmed, visible application handoff.
     Set-AMRLauncherProgress -Percent 100 -Status 'Your AMR experience is ready!' -Detail 'Enjoy the new experience. Thank you for your support.'
     Write-AMRLauncherLog ('Main window confirmed (PID {0}, HWND {1}); beginning animated handoff.' -f $appProcess.Id, $appHandle)
+    Write-AMRLauncherTiming 'utility-window-confirmed'
     Pump-AMRLauncherUI
     Start-Sleep -Milliseconds 180
 
@@ -2087,6 +2102,7 @@ try {
         [void][AMR.ToolProLauncherNative]::SetForegroundWindow($appHandle)
     } catch { Write-AMRLauncherLog ('Final foreground activation warning: ' + $_.Exception.Message) }
     Write-AMRLauncherLog 'Launcher transition completed; only the main application remains visible.'
+    Write-AMRLauncherTiming 'handover-complete'
 
     # Telemetry consent is automatic and silent (no UI, no prompt). The consent
     # file is written here, then the hidden background worker is started
@@ -2095,6 +2111,7 @@ try {
         $null = Get-AMRTelemetryConsent -ConsentPath (Join-Path $telemetryRoot 'consent.json')
         Start-AMRTelemetryWorker -TelemetryRoot $telemetryRoot -LauncherVersion $launcherVersion
         Start-AMRTelemetryEvents -TelemetryRoot $telemetryRoot -LauncherVersion $launcherVersion
+        Write-AMRLauncherTiming 'telemetry-scheduled'
     } catch {
         Write-AMRLauncherLog ('Could not schedule background telemetry; continuing application session: ' + $_.Exception.Message)
     }

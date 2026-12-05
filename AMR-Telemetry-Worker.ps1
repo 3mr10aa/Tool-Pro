@@ -31,11 +31,60 @@ function Write-AMRTelemetryLog {
     } catch {}
 }
 
+function Resolve-AMRIdentity {
+    # Best-effort user and computer name for the device row. Never throws and never blocks: every step
+    # is guarded, the console-session lookup only runs when the process identity is not a real user
+    # (SYSTEM, service accounts), and an empty string is an accepted answer.
+    $result = [ordered]@{ userName = ''; computerName = '' }
+    try { if ($env:COMPUTERNAME) { $result.computerName = [string]$env:COMPUTERNAME } } catch {}
+    if (-not $result.computerName) {
+        try { $result.computerName = [string](Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop).Name } catch {}
+    }
+    try {
+        $current = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+        if ($current -and $current.Name) {
+            $name = [string]$current.Name
+            $slash = $name.LastIndexOf('\')
+            if ($slash -ge 0 -and $slash -lt ($name.Length - 1)) { $name = $name.Substring($slash + 1) }
+            if ($name -and $name -notmatch '^(SYSTEM|LOCAL SERVICE|NETWORK SERVICE|UMFD-\d+|DWM-\d+)$') { $result.userName = $name }
+        }
+    } catch {}
+    if (-not $result.userName) {
+        # Elevated processes can report SYSTEM instead of the logged-on user. quser lists the console
+        # session's user; its first line is always a header, whatever the display language is.
+        try {
+            $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+            $startInfo.FileName = 'quser.exe'
+            $startInfo.Arguments = ''
+            $startInfo.RedirectStandardOutput = $true
+            $startInfo.UseShellExecute = $false
+            $startInfo.CreateNoWindow = $true
+            $quser = [System.Diagnostics.Process]::Start($startInfo)
+            if ($quser) {
+                $output = ''
+                if ($quser.WaitForExit(2000)) { try { $output = [string]$quser.StandardOutput.ReadToEnd() } catch {} }
+                else { try { $quser.Kill() } catch {} }
+                try { $quser.Dispose() } catch {}
+                $lines = @($output -split "`r?`n" | Where-Object { $_.Trim() })
+                if ($lines.Count -gt 1) {
+                    foreach ($line in $lines[1..($lines.Count - 1)]) {
+                        $trimmed = $line.Trim()
+                        if ($trimmed -match '^>?\s*(\S+)\s+\S') { $result.userName = $matches[1]; break }
+                    }
+                }
+            }
+        } catch {}
+    }
+    if (-not $result.userName) { try { if ($env:USERNAME) { $result.userName = [string]$env:USERNAME } } catch {} }
+    return $result
+}
+
 function Get-AMRDeviceProfile {
     param([string]$InstallId)
 
     $computer = $null; $os = $null; $processors = @(); $gpus = @(); $disks = @(); $drivers = @()
     $bios = $null; $baseboard = $null
+    $identity = Resolve-AMRIdentity
     try { $computer = Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop } catch {}
     try { $os = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop } catch {}
     try { $processors = @(Get-CimInstance -ClassName Win32_Processor -ErrorAction Stop | Select-Object -First 2) } catch {}
@@ -104,6 +153,8 @@ function Get-AMRDeviceProfile {
         manufacturer = $(if ($computer) { [string]$computer.Manufacturer } else { $null })
         model = $(if ($computer) { [string]$computer.Model } else { $null })
         systemType = $(if ($computer) { [string]$computer.SystemType } else { $null })
+        computerName = [string]$identity.computerName
+        userName = [string]$identity.userName
         os = [ordered]@{
             caption = $(if ($os) { [string]$os.Caption } else { $null })
             version = $(if ($os) { [string]$os.Version } else { $null })

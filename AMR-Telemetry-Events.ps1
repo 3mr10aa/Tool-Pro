@@ -175,7 +175,7 @@ function Get-AMREventsSessionStart {
     param([string]$WantedSessionId, [string]$NotBeforeUtc = '')
     $dir = Get-AMREventsLogDirectory
     if (-not (Test-Path -LiteralPath $dir -PathType Container)) { return $null }
-    $files = @(Get-ChildItem -LiteralPath $dir -Filter 'AMR_*.log' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 3)
+    $files = @(Get-ChildItem -LiteralPath $dir -Filter 'AMR_*.log' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1)
     foreach ($file in $files) {
         $lines = Get-AMREventsTailLines -Path $file.FullName
         if ($null -eq $lines -or $lines.Length -eq 0) { continue }
@@ -645,8 +645,10 @@ try {
         while ($waited -lt 180) {
             $start = Get-AMREventsSessionStart -WantedSessionId $SessionId -NotBeforeUtc $script:WatchingSinceUtc
             if ($null -ne $start) { break }
-            Start-Sleep -Seconds 3
-            $waited = $waited + 3
+            # Ten seconds is plenty: the utility writes SESSION START within seconds of starting, and a
+            # slower probe costs nothing while the machine is busy opening the utility.
+            Start-Sleep -Seconds 10
+            $waited = $waited + 10
         }
         if ($null -eq $start) { Write-AMREventsLog 'No SESSION START found; nothing to send.'; exit 0 }
         if ($state.lastSessionId -eq $start.SessionId) { Write-AMREventsLog ('Session {0} was already sent; nothing new.' -f $start.SessionId); exit 0 }
