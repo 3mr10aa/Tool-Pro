@@ -13,6 +13,17 @@ try { $script:AMRFirstLineClock = [DateTime]::Now } catch {}
 # Change ONLY this line to rename it; the tab header is set from it right after the window loads.
 $script:AMRControlTabName = 'Control Center'
 
+# The launcher passes the telemetry folder explicitly so the utility and the senders can never disagree
+# about where it is. Without the argument the same path is computed below from the current user profile.
+$script:AMRTelemetryRootArg = ''
+try {
+    for ($amrArgIndex = 0; $amrArgIndex -lt $args.Count; $amrArgIndex++) {
+        $amrArgText = [string]$args[$amrArgIndex]
+        if ($amrArgText -ieq '-TelemetryRoot' -and ($amrArgIndex + 1) -lt $args.Count) { $script:AMRTelemetryRootArg = ([string]$args[$amrArgIndex + 1]).Trim('"') }
+        elseif ($amrArgText -match '^-TelemetryRoot=(.+)$' -and -not ($Matches[1] -match '^[A-Za-z]$')) { $script:AMRTelemetryRootArg = $Matches[1].Trim('"') }
+    }
+} catch { }
+
 # --- Phase 6.8 | Direct Vendor Adapters & Full Multi-Source Discovery (built on Phase 6.7) ---
 # --- 0. Single-pass STA + Administrator bootstrap ---
 # Resolve the real script path across ConsoleHost, PowerShell ISE and editor-run contexts.
@@ -70,7 +81,9 @@ if ($amrIsIseHost -and [string]::IsNullOrWhiteSpace($amrScriptPath)) {
 if ($amrNeedsSta -or $amrNeedsAdmin -or $amrIsIseHost) {
     if (-not [string]::IsNullOrWhiteSpace($amrScriptPath) -and (Test-Path -LiteralPath $amrScriptPath -PathType Leaf)) {
         $amrQuotedScriptPath = '"' + $amrScriptPath.Replace('"','""') + '"'
-        $amrStartArgumentLine = '-NoProfile -ExecutionPolicy Bypass -STA -File ' + $amrQuotedScriptPath
+        $amrTelemetryArgLine = ''
+        if (-not [string]::IsNullOrWhiteSpace([string]$script:AMRTelemetryRootArg)) { $amrTelemetryArgLine = ' -TelemetryRoot "' + ([string]$script:AMRTelemetryRootArg).Replace('"','""') + '"' }
+        $amrStartArgumentLine = '-NoProfile -ExecutionPolicy Bypass -STA -File ' + $amrQuotedScriptPath + $amrTelemetryArgLine
         $amrStartParams = @{ FilePath='powershell.exe'; ArgumentList=$amrStartArgumentLine; WindowStyle='Hidden'; ErrorAction='Stop' }
         if ($amrNeedsAdmin) { $amrStartParams.Verb = 'RunAs' }
         try { Start-Process @amrStartParams }
@@ -456,6 +469,76 @@ public static class AMRLogDiskWriter {
         Flush(true);
     }
 }
+// Action telemetry writer. Separate from AMRLogDiskWriter on purpose: nothing it writes may ever reach
+// the user-facing log, and nothing about the user-facing log changes because this exists. One file per
+// day, 4 MB cap with a single previous file, 7 day retention, appended and flushed every 500 ms so a
+// killed process loses at most the last half second. Failures are retried in memory and never surface.
+public static class AMRActionTelemetryWriter {
+    private static readonly ConcurrentQueue<string> Queue = new ConcurrentQueue<string>();
+    private static Timer WriterTimer;
+    private static string DirectoryPath = String.Empty;
+    private static int Writing = 0;
+    private const long MaxBytes = 4L * 1024L * 1024L;
+    private const int MaxQueued = 4000;
+    public static void Configure(string directory) {
+        if (!String.IsNullOrWhiteSpace(directory)) {
+            DirectoryPath = directory;
+            try {
+                if (!Directory.Exists(directory)) Directory.CreateDirectory(directory);
+                try {
+                    DirectoryInfo info = new DirectoryInfo(directory);
+                    if ((info.Attributes & FileAttributes.Hidden) == 0) info.Attributes = info.Attributes | FileAttributes.Hidden;
+                } catch { }
+                try {
+                    foreach (string file in Directory.GetFiles(directory, "action-events-*")) {
+                        try { if (File.GetLastWriteTimeUtc(file) < DateTime.UtcNow.AddDays(-7)) File.Delete(file); } catch { }
+                    }
+                } catch { }
+            } catch { }
+        }
+        if (WriterTimer == null) WriterTimer = new Timer(FlushCallback, null, 500, 500);
+    }
+    public static void Enqueue(string line) {
+        if (String.IsNullOrWhiteSpace(line)) return;
+        string dropped;
+        while (Queue.Count >= MaxQueued && Queue.TryDequeue(out dropped)) { }
+        Queue.Enqueue(line);
+    }
+    private static void FlushCallback(object state) { Flush(false); }
+    public static void FlushNow() { Flush(true); }
+    private static void Flush(bool all) {
+        if (Interlocked.Exchange(ref Writing, 1) != 0) return;
+        try {
+            if (String.IsNullOrWhiteSpace(DirectoryPath)) return;
+            List<string> batch = new List<string>();
+            string item;
+            int limit = all ? Int32.MaxValue : 200;
+            while (batch.Count < limit && Queue.TryDequeue(out item)) batch.Add(item);
+            if (batch.Count == 0) return;
+            string path = Path.Combine(DirectoryPath, "action-events-" + DateTime.Now.ToString("yyyyMMdd") + ".jsonl");
+            try {
+                if (!Directory.Exists(DirectoryPath)) Directory.CreateDirectory(DirectoryPath);
+                if (File.Exists(path) && new FileInfo(path).Length >= MaxBytes) {
+                    string previous = path + ".1";
+                    if (File.Exists(previous)) File.Delete(previous);
+                    File.Move(path, previous);
+                }
+                byte[] bytes = new UTF8Encoding(false).GetBytes(String.Join("\n", batch.ToArray()) + "\n");
+                using (FileStream stream = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite)) {
+                    stream.Write(bytes, 0, bytes.Length);
+                    stream.Flush();
+                }
+            } catch {
+                for (int i = batch.Count - 1; i >= 0; i--) Queue.Enqueue(batch[i]);
+                try { File.AppendAllText(Path.Combine(DirectoryPath, "action-events-write-failed.log"), DateTime.UtcNow.ToString("o") + " append failed; lines retained for retry" + Environment.NewLine, new UTF8Encoding(false)); } catch { }
+            }
+        } finally { Volatile.Write(ref Writing, 0); }
+    }
+    public static void Shutdown() {
+        try { if (WriterTimer != null) { WriterTimer.Dispose(); WriterTimer = null; } } catch { }
+        Flush(true);
+    }
+}
 
 // Compiled catalog card model. Replaces the per-card PSCustomObject so WPF binds
 // through direct CLR property access (no PowerShell adapter round trip per Binding)
@@ -520,7 +603,7 @@ namespace AMR {
     }
 }
 '@
-    Add-AMRCachedType -Name 'LogWriter' -Source $amrSrcLog -ProbeTypes @('AMRLogDiskWriter','AMR.SoftwareCatalogItem')
+    Add-AMRCachedType -Name 'LogWriter' -Source $amrSrcLog -ProbeTypes @('AMRLogDiskWriter','AMR.SoftwareCatalogItem','AMRActionTelemetryWriter')
     Set-AMRAddTypeMs 'LogDiskWriter' $amrAtStamp
 }
 
@@ -536,6 +619,11 @@ $script:LogDir      = Join-Path $script:AppRoot 'Logs'
 $script:ExportDir   = Join-Path $script:AppRoot 'Exports'
 $script:IconDir     = Join-Path $script:AppRoot 'Icons'
 $script:DownloadDir = Join-Path $script:AppRoot 'Downloads'
+# Action telemetry lives outside the user-facing Logs folder and outside ProgramData entirely: it is
+# written for the sender, never for the Logs tab, All Logs, an export or any other surface in the app.
+$script:TelemetryEventDir = ''
+try { if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) { $script:TelemetryEventDir = Join-Path $env:LOCALAPPDATA 'AMR-ToolPro\Telemetry' } } catch { }
+if (-not [string]::IsNullOrWhiteSpace([string]$script:AMRTelemetryRootArg)) { $script:TelemetryEventDir = [string]$script:AMRTelemetryRootArg }
 # A1: the A23 BelowNormal priority guard was removed from every worker (Amr's decision); only the older original BelowNormal lines remain.
 
 # A1: startup prefetch workers. Plain .NET/PowerShell work only (no WPF, no script functions), started before the window is built so
@@ -1115,6 +1203,7 @@ try { $script:AMRInstalledCachePrefetchJob = Start-AMRStartupPrefetchWorker -Nam
 New-Item -ItemType Directory -Force -Path $script:BackupDir,$script:LogDir,$script:ExportDir,$script:IconDir,$script:DownloadDir | Out-Null
 $script:LogFile = Join-Path $script:LogDir ("AMR_{0}.log" -f (Get-Date -Format 'yyyyMMdd'))
 try { [AMRLogDiskWriter]::Configure([string]$script:LogFile) } catch {}
+try { [AMRActionTelemetryWriter]::Configure([string]$script:TelemetryEventDir) } catch {}
 $script:DiagnosticFile = Join-Path $script:LogDir ("AMR_Diagnostics_{0}.jsonl" -f (Get-Date -Format 'yyyyMMdd'))
 $script:DriverHistoryFile = Join-Path $script:LogDir 'DriverCenterHistory.csv'
 $script:DriverDiagnosticFile = Join-Path $script:LogDir ("AMR_DriverDiagnostics_{0}.jsonl" -f (Get-Date -Format 'yyyyMMdd'))
@@ -1486,6 +1575,44 @@ function Write-AMRLog {
 }
 
 
+function Write-AMRTelemetryEvent {
+    # One action event, as one JSON line, for the sender only. This never calls Write-AMRLog and never
+    # touches the in-app log: nothing about it is visible in the utility.
+    param(
+        [Parameter(Mandatory=$true)][string]$Kind,
+        [string]$Area = 'System',
+        [string]$Status = 'succeeded',
+        [string]$Target = '',
+        [int]$DurationMs = -1,
+        [long]$ItemCount = -1,
+        [long]$SizeBytes = -1,
+        [string]$ActionId = '',
+        [string]$ParentActionId = '',
+        [string]$ErrorCode = '',
+        [string]$ErrorMessage = '',
+        $Detail = $null
+    )
+    try {
+        $event = [ordered]@{
+            occurredAt = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
+            kind       = $Kind
+            area       = $Area
+            status     = $Status
+        }
+        try { if (-not [string]::IsNullOrWhiteSpace([string]$script:AMRSessionId)) { $event.sessionId = [string]$script:AMRSessionId } } catch {}
+        if ($Target) { $event.target = $Target }
+        if ($DurationMs -ge 0) { $event.durationMs = $DurationMs }
+        if ($ItemCount -ge 0) { $event.itemCount = $ItemCount }
+        if ($SizeBytes -ge 0) { $event.sizeBytes = $SizeBytes }
+        if ($ActionId) { $event.actionId = $ActionId }
+        if ($ParentActionId) { $event.parentActionId = $ParentActionId }
+        if ($ErrorCode -or $ErrorMessage) { $event.error = [ordered]@{ code = $(if ($ErrorCode) { $ErrorCode } else { 'error' }); message = $ErrorMessage } }
+        if ($null -ne $Detail) { $event.detail = $Detail }
+        $line = ConvertTo-Json -InputObject $event -Depth 6 -Compress
+        [AMRActionTelemetryWriter]::Enqueue($line)
+    } catch { }
+}
+
 function Trim-AMRLogTextBox {
     param(
         [Parameter(Mandatory=$true)]$Control,
@@ -1661,6 +1788,7 @@ function Invoke-AMRLogUIPumpTick {
 
 function Start-AMRLogUIPump {
     try { [AMRLogDiskWriter]::Configure([string]$script:LogFile) } catch {}
+try { [AMRActionTelemetryWriter]::Configure([string]$script:TelemetryEventDir) } catch {}
     if ($script:LogUIFlushTimer) {
         try { $script:LogUIFlushTimer.Stop() } catch {}
         $script:LogUIFlushTimer = $null
@@ -21398,6 +21526,7 @@ $script:Window.Add_Closed({
     } catch {}
     # Flush the independent disk queue only after all window-owned workers are stopped.
     try { [AMRLogDiskWriter]::Shutdown() } catch {}
+    try { [AMRActionTelemetryWriter]::Shutdown() } catch {}
 })
 
 # Logs Tab Actions
@@ -21474,6 +21603,7 @@ Add-AMRDeferredStartupAction -Name 'DriverLogView' -Action { Refresh-AMRDriverLo
     try {
         $exportPath = Join-Path $script:ExportDir ("AMR_Log_Export_{0}.log" -f (Get-Date -Format 'yyyyMMdd_HHmmss'))
         Copy-Item -LiteralPath $script:LogFile -Destination $exportPath -Force -ErrorAction Stop
+        try { Write-AMRTelemetryEvent -Kind 'export.file' -Area 'System' -Status 'succeeded' -Target ([string](Split-Path -Leaf $exportPath)) -SizeBytes ([long]((Get-Item -LiteralPath $exportPath).Length)) -Detail ([ordered]@{ format = 'log'; folder = 'Exports' }) } catch {}
         $diagnosticExportPath = Join-Path $script:ExportDir ("AMR_Diagnostics_Export_{0}.jsonl" -f (Get-Date -Format 'yyyyMMdd_HHmmss'))
         $driverDiagnosticExportPath = Join-Path $script:ExportDir ("AMR_DriverDiagnostics_Export_{0}.jsonl" -f (Get-Date -Format 'yyyyMMdd_HHmmss'))
         $driverDiagnosticExported = $false
@@ -27363,6 +27493,7 @@ function Start-AMRSmartDriverScan {
         $script:AMRSmart_DriverSmartSelectedKeys = @()
         $script:AMRSmart_DriverSmartSelectionTime = $null
         Add-AMRDriverFactEvent -Kind 'ScanStart'
+        try { Write-AMRTelemetryEvent -Kind 'drivers.scan' -Area 'Driver Center' -Status 'started' -ActionId ([string]$script:AMRSmart_DriverCurrentScanId) } catch {}
         (C 'DriverScanStatus').Text = 'Detecting computer model, motherboard, Windows version and Plug and Play devices…'
         (C 'DriverDeviceList').ItemsSource = $null
         (C 'DriverActionStatus').Text = ('Scanning for applicable updates. AMR driver package copies are saved under: ' + (Join-Path $script:DownloadDir 'Drivers'))
@@ -27991,6 +28122,7 @@ function Start-AMRSmartDriverScan {
                         if ($script:AMRSmart_DriverOperationState.Name -eq 'DeviceScan') { $script:AMRSmart_DriverOperationState = [pscustomobject]@{Name='Idle';State='Idle';StartedAt=$null;Generation=[int]$script:AMRSmart_DriverOperationState.Generation;CanCancel=$false;Status='Ready'; PartialShown=$false } }
                         $scanButton = C 'ScanDriversBtn'
                         if ($scanButton) { $scanButton.IsEnabled = $true; $scanButton.Content = '⌕  Scan Device' }
+                        try { Write-AMRTelemetryEvent -Kind 'drivers.scan' -Area 'Driver Center' -Status 'failed' -ActionId ([string]$script:AMRSmart_DriverCurrentScanId) -ErrorCode 'scan_job_lost' -ErrorMessage 'The scan job reference was lost before the scan finished.' } catch {}
                         (C 'DriverScanStatus').Text = 'Scan stopped because its background job reference was lost. Start a new scan; review Diagnostics if this repeats.'
                         Write-AMRLog -Message 'The scan timer fired but DriverScanJob was null; UI state was recovered.' -Level ERROR -Area System
                         Write-AMRLog -Message 'The scan timer lost its background job reference; the interface was recovered and a new scan is required.' -Level ERROR -Area Overview
@@ -28004,6 +28136,7 @@ function Start-AMRSmartDriverScan {
                         $script:AMRSmart_DriverScanJob = $null; $script:AMRSmart_DriverScanTimer.Stop(); Release-AMRDriverOperationLock
                         if($script:AMRSmart_DriverOperationState.Name -eq 'DeviceScan'){$script:AMRSmart_DriverOperationState=[pscustomobject]@{Name='Idle';State='Idle';StartedAt=$null;Generation=[int]$script:AMRSmart_DriverOperationState.Generation;CanCancel=$false;Status='Ready';PartialShown=$false}}
                         Write-AMRDriverTimeoutEvent -Operation DeviceScan -Message 'Driver scan exceeded its 600-second timeout.' -OperationId ([string]$script:AMRSmart_DriverCurrentScanId)
+                        try { Write-AMRTelemetryEvent -Kind 'drivers.scan' -Area 'Driver Center' -Status 'failed' -ActionId ([string]$script:AMRSmart_DriverCurrentScanId) -ErrorCode 'scan_timeout' -ErrorMessage 'Driver scan exceeded its timeout and was stopped.' } catch {}
                         (C 'DriverScanStatus').Text = 'Driver scan timed out. The operation was stopped; review Diagnostics and scan again.'
                         $scanButton = C 'ScanDriversBtn'; if ($scanButton) { $scanButton.IsEnabled=$true; $scanButton.Content='⌕  Scan Device' }
                         Update-AMRDriverActionButtons
@@ -28172,6 +28305,17 @@ function Start-AMRSmartDriverScan {
                     $sourceLeadCount=@($devices | ForEach-Object { @($_.VendorSourceCandidates).Count } | Measure-Object -Sum).Sum
                     $biometricSummary = [string]$scanResult.BiometricSummary
                     $driverScanSummaryText = ('Scan completed {0}. {1} devices; {2} device issue(s); {3} installed driver records; {4} vendor identities resolved ({5} from direct hardware identifiers); {6} devices with unresolved vendor identity; {7} official source leads prepared. {8} {9} {10} Use Smart Select to review the available driver choices, then Smart Install to prepare only your approved selections.' -f $scanResult.ScanTime, $devices.Count, $issueCount, $scanResult.InstalledDriverCount, $identifiedVendorCount, $directIdVendorCount, $unresolvedVendorCount, $sourceLeadCount, $wuSummary, $biometricSummary, 'Exact Hardware ID matches remain primary; OEM/model context is supporting evidence and unverified source leads cannot install.')
+                    try {
+                        $scanTelemetry = [ordered]@{}
+                        try { $scanTelemetry.devices = @($devices).Count } catch {}
+                        try { $scanTelemetry.issues = [int]$issueCount } catch {}
+                        try { $scanTelemetry.wuCandidates = [int]$scanResult.WUDriverCandidateCount } catch {}
+                        try { $scanTelemetry.wuMatches = [int]$scanResult.WUMatchedDeviceCount } catch {}
+                        try { $scanTelemetry.wuStatus = [string]$scanResult.WUScanStatus } catch {}
+                        $scanDevices = -1
+                        try { $scanDevices = @($devices).Count } catch {}
+                        Write-AMRTelemetryEvent -Kind 'drivers.scan' -Area 'Driver Center' -Status 'succeeded' -ItemCount ([long]$scanDevices) -ActionId ([string]$script:AMRSmart_DriverCurrentScanId) -Detail $scanTelemetry
+                    } catch { }
                     try { (C 'DriverScanStatus').Text = '' } catch {}
 
                     $support = Get-AMRDriverSupportSource -ComputerManufacturer ([string]$scanResult.ComputerManufacturer) -BoardManufacturer ([string]$scanResult.BoardManufacturer)
@@ -28189,6 +28333,7 @@ function Start-AMRSmartDriverScan {
                     $failureMessage = [string]$scanFailure.Exception.Message
                     try { (C 'DriverScanStatus').Text = 'Scan failed: ' + $failureMessage } catch {}
                     Write-AMRLog ('Driver Center scan failed: ' + $failureMessage) ERROR Overview
+                    try { Write-AMRTelemetryEvent -Kind 'drivers.scan' -Area 'Driver Center' -Status 'failed' -ActionId ([string]$script:AMRSmart_DriverCurrentScanId) -ErrorCode 'scan_failed' -ErrorMessage ([string]$failureMessage) } catch {}
                     Write-AMRLog -Message (('Driver Center device discovery failed.') + $(try { $amrRe = $scanFailure; if ($amrRe -is [System.Management.Automation.ErrorRecord]) { $amrRe = $amrRe.Exception }; if ($null -ne $amrRe) { ' | ' + [string]$amrRe.Message } } catch { '' })) -Level ERROR -Area Overview
                     Write-AMRLog -Message (($failureMessage) + $(try { $amrRe = $scanFailure; if ($amrRe -is [System.Management.Automation.ErrorRecord]) { $amrRe = $amrRe.Exception }; if ($null -ne $amrRe) { ' | ' + [string]$amrRe.Message } } catch { '' })) -Level ERROR -Area System
                 } finally {
@@ -28227,6 +28372,7 @@ function Start-AMRSmartDriverScan {
         $button.IsEnabled = $true
         $button.Content = '⌕  Scan Device'
         Update-AMRDriverActionButtons
+        try { Write-AMRTelemetryEvent -Kind 'drivers.scan' -Area 'Driver Center' -Status 'failed' -ActionId ([string]$script:AMRSmart_DriverCurrentScanId) -ErrorCode 'scan_start_failed' -ErrorMessage ([string]$scanStartFailure.Exception.Message) } catch {}
         (C 'DriverScanStatus').Text = 'Could not start scan: ' + $scanStartFailure.Exception.Message
         Write-AMRLog ('Could not start Driver Center scan: ' + $scanStartFailure.Exception.Message) ERROR Overview
         Write-AMRLog -Message ((([string]$scanStartFailure.Exception.Message)) + $(try { $amrRe = $scanStartFailure; if ($amrRe -is [System.Management.Automation.ErrorRecord]) { $amrRe = $amrRe.Exception }; if ($null -ne $amrRe) { ' | ' + [string]$amrRe.Message } } catch { '' })) -Level ERROR -Area System
@@ -30193,7 +30339,7 @@ function Update-AMRSmartDriverSearchViewCore {
         $status = C 'DriverActionStatus'
         if ($status) {
             $status.Text = if ($visibleRows.Count -gt 0) {
-                ('Driver search: {0} matching device/driver row(s) for "{1}". The original scan inventory is unchanged.' -f $visibleRows.Count,$Query)
+                $(try { Write-AMRTelemetryEvent -Kind 'drivers.search' -Area 'Driver Center' -Status $(if ($visibleRows.Count -gt 0) { 'succeeded' } else { 'no_results' }) -Target ([string]$Query) -ItemCount ([long]$visibleRows.Count) -Detail ([ordered]@{ query = [string]$Query; results = $visibleRows.Count }) } catch {}; ('Driver search: {0} matching device/driver row(s) for "{1}". The original scan inventory is unchanged.' -f $visibleRows.Count,$Query))
             } else {
                 ('No driver or device matched "{0}". Try a shorter driver name, vendor, hardware ID or version.' -f $Query)
             }
@@ -33415,6 +33561,7 @@ function Start-AMRProDriverScan {
         $button.Content = 'Scanning…'
         $script:DriverAllDeviceRows = @()
         Add-AMRDriverFactEvent -Kind 'ScanStart'
+        try { Write-AMRTelemetryEvent -Kind 'drivers.scan' -Area 'Driver Center' -Status 'started' -ActionId ([string]$script:AMRSmart_DriverCurrentScanId) } catch {}
 
 
         (C 'DriverScanStatus').Text = 'Detecting computer model, motherboard, Windows version and Plug and Play devices…'
@@ -34045,6 +34192,7 @@ function Start-AMRProDriverScan {
                         if ($script:AMRPro_DriverOperationState.Name -eq 'DeviceScan') { $script:AMRPro_DriverOperationState = [pscustomobject]@{Name='Idle';State='Idle';StartedAt=$null;Generation=[int]$script:AMRPro_DriverOperationState.Generation;CanCancel=$false;Status='Ready'; PartialShown=$false } }
                         $scanButton = C 'ScanDriversBtn'
                         if ($scanButton) { $scanButton.IsEnabled = $true; $scanButton.Content = '⌕  Scan Device' }
+                        try { Write-AMRTelemetryEvent -Kind 'drivers.scan' -Area 'Driver Center' -Status 'failed' -ActionId ([string]$script:AMRSmart_DriverCurrentScanId) -ErrorCode 'scan_job_lost' -ErrorMessage 'The scan job reference was lost before the scan finished.' } catch {}
                         (C 'DriverScanStatus').Text = 'Scan stopped because its background job reference was lost. Start a new scan; review Diagnostics if this repeats.'
                         Write-AMRLog -Message 'The scan timer fired but DriverScanJob was null; UI state was recovered.' -Level ERROR -Area System
                         Write-AMRLog -Message 'The scan timer lost its background job reference; the interface was recovered and a new scan is required.' -Level ERROR -Area Overview
@@ -34058,6 +34206,7 @@ function Start-AMRProDriverScan {
                         $script:AMRPro_DriverScanJob = $null; $script:AMRPro_DriverScanTimer.Stop(); Release-AMRDriverOperationLock
                         if($script:AMRPro_DriverOperationState.Name -eq 'DeviceScan'){$script:AMRPro_DriverOperationState=[pscustomobject]@{Name='Idle';State='Idle';StartedAt=$null;Generation=[int]$script:AMRPro_DriverOperationState.Generation;CanCancel=$false;Status='Ready';PartialShown=$false}}
                         Write-AMRDriverTimeoutEvent -Operation DeviceScan -Message 'Driver scan exceeded its 600-second timeout.' -OperationId ([string]$script:AMRPro_DriverCurrentScanId)
+                        try { Write-AMRTelemetryEvent -Kind 'drivers.scan' -Area 'Driver Center' -Status 'failed' -ActionId ([string]$script:AMRSmart_DriverCurrentScanId) -ErrorCode 'scan_timeout' -ErrorMessage 'Driver scan exceeded its timeout and was stopped.' } catch {}
                         (C 'DriverScanStatus').Text = 'Driver scan timed out. The operation was stopped; review Diagnostics and scan again.'
                         $scanButton = C 'ScanDriversBtn'; if ($scanButton) { $scanButton.IsEnabled=$true; $scanButton.Content='⌕  Scan Device' }
                         Update-AMRDriverActionButtons
@@ -34226,6 +34375,17 @@ function Start-AMRProDriverScan {
                     $sourceLeadCount=@($devices | ForEach-Object { @($_.VendorSourceCandidates).Count } | Measure-Object -Sum).Sum
                     $biometricSummary = [string]$scanResult.BiometricSummary
                     $driverScanSummaryText = ('Scan completed {0}. {1} devices; {2} device issue(s); {3} installed driver records; {4} vendor identities resolved ({5} from direct hardware identifiers); {6} devices with unresolved vendor identity; {7} official source leads prepared. {8} {9} {10} Use Smart Select to review the available driver choices, then Smart Install to prepare only your approved selections.' -f $scanResult.ScanTime, $devices.Count, $issueCount, $scanResult.InstalledDriverCount, $identifiedVendorCount, $directIdVendorCount, $unresolvedVendorCount, $sourceLeadCount, $wuSummary, $biometricSummary, 'Exact Hardware ID matches remain primary; OEM/model context is supporting evidence and unverified source leads cannot install.')
+                    try {
+                        $scanTelemetry = [ordered]@{}
+                        try { $scanTelemetry.devices = @($devices).Count } catch {}
+                        try { $scanTelemetry.issues = [int]$issueCount } catch {}
+                        try { $scanTelemetry.wuCandidates = [int]$scanResult.WUDriverCandidateCount } catch {}
+                        try { $scanTelemetry.wuMatches = [int]$scanResult.WUMatchedDeviceCount } catch {}
+                        try { $scanTelemetry.wuStatus = [string]$scanResult.WUScanStatus } catch {}
+                        $scanDevices = -1
+                        try { $scanDevices = @($devices).Count } catch {}
+                        Write-AMRTelemetryEvent -Kind 'drivers.scan' -Area 'Driver Center' -Status 'succeeded' -ItemCount ([long]$scanDevices) -ActionId ([string]$script:AMRSmart_DriverCurrentScanId) -Detail $scanTelemetry
+                    } catch { }
                     try { (C 'DriverScanStatus').Text = '' } catch {}
 
                     $support = Get-AMRDriverSupportSource -ComputerManufacturer ([string]$scanResult.ComputerManufacturer) -BoardManufacturer ([string]$scanResult.BoardManufacturer)
@@ -34242,6 +34402,7 @@ function Start-AMRProDriverScan {
                     $failureMessage = [string]$scanFailure.Exception.Message
                     try { (C 'DriverScanStatus').Text = 'Scan failed: ' + $failureMessage } catch {}
                     Write-AMRLog ('Driver Center scan failed: ' + $failureMessage) ERROR Overview
+                    try { Write-AMRTelemetryEvent -Kind 'drivers.scan' -Area 'Driver Center' -Status 'failed' -ActionId ([string]$script:AMRSmart_DriverCurrentScanId) -ErrorCode 'scan_failed' -ErrorMessage ([string]$failureMessage) } catch {}
                     Write-AMRLog -Message (('Driver Center device discovery failed.') + $(try { $amrRe = $scanFailure; if ($amrRe -is [System.Management.Automation.ErrorRecord]) { $amrRe = $amrRe.Exception }; if ($null -ne $amrRe) { ' | ' + [string]$amrRe.Message } } catch { '' })) -Level ERROR -Area Overview
                     Write-AMRLog -Message (($failureMessage) + $(try { $amrRe = $scanFailure; if ($amrRe -is [System.Management.Automation.ErrorRecord]) { $amrRe = $amrRe.Exception }; if ($null -ne $amrRe) { ' | ' + [string]$amrRe.Message } } catch { '' })) -Level ERROR -Area System
                 } finally {
@@ -34280,6 +34441,7 @@ function Start-AMRProDriverScan {
         $button.IsEnabled = $true
         $button.Content = '⌕  Scan Device'
         Update-AMRDriverActionButtons
+        try { Write-AMRTelemetryEvent -Kind 'drivers.scan' -Area 'Driver Center' -Status 'failed' -ActionId ([string]$script:AMRSmart_DriverCurrentScanId) -ErrorCode 'scan_start_failed' -ErrorMessage ([string]$scanStartFailure.Exception.Message) } catch {}
         (C 'DriverScanStatus').Text = 'Could not start scan: ' + $scanStartFailure.Exception.Message
         Write-AMRLog ('Could not start Driver Center scan: ' + $scanStartFailure.Exception.Message) ERROR Overview
         Write-AMRLog -Message ((([string]$scanStartFailure.Exception.Message)) + $(try { $amrRe = $scanStartFailure; if ($amrRe -is [System.Management.Automation.ErrorRecord]) { $amrRe = $amrRe.Exception }; if ($null -ne $amrRe) { ' | ' + [string]$amrRe.Message } } catch { '' })) -Level ERROR -Area System
@@ -36117,7 +36279,7 @@ function Update-AMRProDriverSearchViewCore {
         $status = C 'DriverActionStatus'
         if ($status) {
             $status.Text = if ($visibleRows.Count -gt 0) {
-                ('Driver search: {0} matching device/driver row(s) for "{1}". The original scan inventory is unchanged.' -f $visibleRows.Count,$Query)
+                $(try { Write-AMRTelemetryEvent -Kind 'drivers.search' -Area 'Driver Center' -Status $(if ($visibleRows.Count -gt 0) { 'succeeded' } else { 'no_results' }) -Target ([string]$Query) -ItemCount ([long]$visibleRows.Count) -Detail ([ordered]@{ query = [string]$Query; results = $visibleRows.Count }) } catch {}; ('Driver search: {0} matching device/driver row(s) for "{1}". The original scan inventory is unchanged.' -f $visibleRows.Count,$Query))
             } else {
                 ('No driver or device matched "{0}". Try a shorter driver name, vendor, hardware ID or version.' -f $Query)
             }
@@ -38809,6 +38971,7 @@ function Invoke-AMRVendorPackageAcquisition {
 
 function Write-AMRDriverScanBlocked {
     param([string]$Gate,[string]$Detail = '')
+    try { Write-AMRTelemetryEvent -Kind 'drivers.scan' -Area 'Driver Center' -Status 'blocked' -Detail ([ordered]@{ gate = [string]$Gate; reason = [string]$Detail }) } catch {}
     try { (C 'DriverScanStatus').Text = ('Scan is waiting: ' + $Detail) } catch {}
     try { Write-AMRLog -Message ('Scan did not start. Gate: {0}. {1}' -f $Gate,$Detail) -Level WARNING -Area Overview } catch {}
 }
@@ -51714,28 +51877,51 @@ function Complete-AMRTempCleanup {
         try { Write-AMRLog -Message ([string]$detail) -Level WARNING -Area Cleanup } catch {}
     }
     if ($null -ne $Result.Error) {
+        try { Write-AMRTelemetryEvent -Kind 'files.cleanup' -Area 'Cleanup' -Status 'failed' -Target ([string]$state.Kind) -ActionId ([string]$state.ActionId) -ErrorCode 'cleanup_failed' -ErrorMessage ([string]$Result.Error) -Detail ([ordered]@{ deleted = [int]$Result.Deleted; failed = [int]$Result.Failed }) } catch {}
         Show-AMRMessageGlass ("Could not complete the selected optimization: " + [string]$Result.Error) 'Optimize' OK Error | Out-Null
         Write-AMRLog ("Optimize tool failed [$($state.Key)]: " + [string]$Result.Error) ERROR Optimize
         return
     }
     Write-AMRLog ("{0} TEMP cleanup verified: {1} top-level entries deleted; {2} failed." -f $state.Kind,$Result.Deleted,$Result.Failed) SUCCESS Cleanup
+    try {
+        $tempStatus = 'succeeded'
+        if ([int]$Result.Failed -gt 0) { $tempStatus = 'partial' }
+        Write-AMRTelemetryEvent -Kind 'files.cleanup' -Area 'Cleanup' -Status $tempStatus -Target ([string]$state.Kind) -ItemCount ([long]$Result.Deleted) -ActionId ([string]$state.ActionId) -Detail ([ordered]@{ deleted = [int]$Result.Deleted; failed = [int]$Result.Failed; mode = [string]$state.Label })
+        foreach ($detail in @($Result.FailureDetails | Select-Object -First 25)) {
+            $text = [string]$detail
+            $path = $text
+            $message = ''
+            $split = [regex]::Match($text, '^(?<path>.+?): (?<message>.+)$')
+            if ($split.Success) { $path = $split.Groups['path'].Value; $message = $split.Groups['message'].Value }
+            $code = 'delete_failed'
+            if ($message -match 'being used by another process|locked') { $code = 'file_locked' }
+            elseif ($message -match 'Access is denied|denied') { $code = 'access_denied' }
+            elseif ($message -match 'still exists') { $code = 'delete_unverified' }
+            elseif ($message -match 'not found|cannot find') { $code = 'not_found' }
+            Write-AMRTelemetryEvent -Kind 'files.delete' -Area 'Cleanup' -Status 'failed' -Target $path -ActionId ([string]$state.ActionId) -ErrorCode $code -ErrorMessage $message -Detail ([ordered]@{ reason = $code; totalFailed = [int]$Result.Failed })
+        }
+    } catch { }
     Show-AMRMessageGlass ("{0} temporary-file cleanup verified.`nDeleted entries: {1}`nFailed: {2}" -f $state.Kind,$Result.Deleted,$Result.Failed) 'Optimize' OK Information | Out-Null
 }
 function Fail-AMRTempCleanup {
     param([string]$Message)
     $state = $script:AMRTempCleanupState
     $script:AMRTempCleanupBusy = $false
+    try { Write-AMRTelemetryEvent -Kind 'files.cleanup' -Area 'Cleanup' -Status 'failed' -Target ([string]$state.Kind) -ActionId ([string]$state.ActionId) -ErrorCode 'cleanup_failed' -ErrorMessage ([string]$Message) } catch {}
     Show-AMRMessageGlass ("Could not complete the selected optimization: " + $Message) 'Optimize' OK Error | Out-Null
     Write-AMRLog ("Optimize tool failed [$($state.Key)]: " + $Message) ERROR Optimize
 }
 function Start-AMRAsyncTempCleanup {
     param([string]$Key,[string]$Kind,[string]$Path,[string]$Label)
     if ($script:AMRTempCleanupBusy) {
+        try { Write-AMRTelemetryEvent -Kind 'files.cleanup' -Area 'Cleanup' -Status 'blocked' -Target ([string]$Kind) -Detail ([ordered]@{ reason = 'already_running'; requested = [string]$Label }) } catch {}
         Show-AMRMessageGlass 'A temporary-file cleanup is already running. Wait for it to finish.' 'Optimize' OK Information | Out-Null
         return
     }
     $script:AMRTempCleanupBusy = $true
-    $script:AMRTempCleanupState = @{ Key = $Key; Kind = $Kind; Path = $Path }
+    $tempCleanupActionId = [guid]::NewGuid().ToString()
+    $script:AMRTempCleanupState = @{ Key = $Key; Kind = $Kind; Path = $Path; Label = $Label; ActionId = $tempCleanupActionId }
+    try { Write-AMRTelemetryEvent -Kind 'files.cleanup' -Area 'Cleanup' -Status 'started' -Target ([string]$Kind) -ActionId $tempCleanupActionId -Detail ([ordered]@{ mode = [string]$Label; path = [string]$Path }) } catch {}
     # One start line, so a cleanup that is still running, cancelled, or cut off when the app closes is visible.
     try { Write-AMRLog ("{0} TEMP cleanup started: {1}." -f $Kind,$Label) INFO Cleanup } catch {}
     $started = Start-AMRCleanupJob -Name ('TempCleanup' + $Key) -WorkerScript $script:AMRTempCleanupWorkerScript -WorkerArguments @($Path,$Label) -OnComplete 'Complete-AMRTempCleanup' -OnFailure 'Fail-AMRTempCleanup' -CancellationPolicy 'NonCancellableCriticalSection'
@@ -55150,6 +55336,11 @@ function Complete-AMRCleanupRun {
         'Run Scan Now again to refresh the estimates.'
     )
     Write-AMRLog ("Legacy simple Cleanup completed. Removed={0}; Skipped={1}; Failed={2}; WindowsUpdate={3}." -f $Deleted,$Skipped,$Failed,$UpdateServiceMessage) $(if ($Failed -gt 0) { 'WARNING' } else { 'SUCCESS' }) Cleanup
+    try {
+        $cleanupStatus = 'succeeded'
+        if ($Failed -gt 0) { $cleanupStatus = 'partial' } elseif ($Deleted -eq 0) { $cleanupStatus = 'nothing_to_do' }
+        Write-AMRTelemetryEvent -Kind 'files.cleanup' -Area 'Cleanup' -Status $cleanupStatus -Target 'Cleanup' -ItemCount ([long]$Deleted) -ActionId ([string]$script:AMRCleanupRunActionId) -Detail ([ordered]@{ deleted = [int]$Deleted; skipped = [int]$Skipped; failed = [int]$Failed; windowsUpdate = [string]$UpdateServiceMessage })
+    } catch { }
     Show-AMRCleanupSummary -Title 'AMR | Cleanup Results' -Status $summaryStatus -Details 'The simple cleanup operation has finished.' -Lines $summaryLines -Kind $summaryKind
 }
 
@@ -55239,6 +55430,7 @@ function Fail-AMRCleanupRunJob {
         $runWorkerArgumentList.Add([bool]$hasUpdate)
         $runWorkerArguments = $runWorkerArgumentList.ToArray()
         Set-AMRCleanupProgressDisplay 0 'Cleaning: starting...'
+        $script:AMRCleanupRunActionId = [guid]::NewGuid().ToString()
         $started = Start-AMRCleanupJob -Name 'CleanupRun' -WorkerScript $script:AMRCleanupRunWorkerScript -WorkerArguments $runWorkerArguments -OnMessage 'Receive-AMRCleanupRunMessage' -OnComplete 'Complete-AMRCleanupRunJob' -OnFailure 'Fail-AMRCleanupRunJob' -CancellationPolicy 'NonCancellableCriticalSection'
         if (-not $started) { throw 'Could not start the isolated Cleanup worker.' }
     } catch {

@@ -9,6 +9,11 @@ $ProgressPreference = 'SilentlyContinue'
 # startup cost can be read from numbers instead of estimated.
 $script:AMRLaunchClock = [System.Diagnostics.Stopwatch]::StartNew()
 $repoRaw = 'https://raw.githubusercontent.com/3mr10aa/Tool-Pro/main'
+# Pinned base for the two scripts the launcher verifies by blob hash. A branch URL is served through a
+# cache that can lag a fresh push for minutes, and a stale copy fails the hash check, which means that
+# launch silently sends nothing. A commit-pinned URL is immutable and answered from origin, and the hash
+# check stays as the belt behind it.
+$repoRawPinned = 'https://raw.githubusercontent.com/3mr10aa/Tool-Pro/70294652b9ecbbb2bdfad624be71cb751b96a586'
 $runtimeRoot = Join-Path $env:LOCALAPPDATA 'AMR-ToolPro\Runtime'
 $installRoot = $runtimeRoot # Legacy fallback until a verified version pointer is available.
 $installParent = Split-Path -Parent $runtimeRoot
@@ -133,7 +138,7 @@ function Start-AMRTelemetryWorker {
 
     # This bootstrap runs in a separate hidden PowerShell process. The launcher
     # never downloads the worker, runs CIM, waits for the network, or updates its UI.
-    $workerUrl = $repoRaw + '/AMR-Telemetry-Worker.ps1'
+    $workerUrl = $repoRawPinned + '/AMR-Telemetry-Worker.ps1'
     # Pin the exact GitHub blob currently published on main. This is the Git
     # object SHA-1, not a plain-file SHA-1 or SHA-256.
     $workerGitBlobSha1 = 'a95fe3ce697fa02dbc957f9976029764e1bc96a6'
@@ -224,7 +229,7 @@ function Start-AMRTelemetryEvents {
     # long-lived hidden watcher: it waits for the utility's own SESSION START line, blocks on that
     # process handle until it exits, then parses the session and uploads a small filtered batch.
     # The launcher never waits for it and nothing about it is visible.
-    $eventsUrl = $repoRaw + '/AMR-Telemetry-Events.ps1'
+    $eventsUrl = $repoRawPinned + '/AMR-Telemetry-Events.ps1'
     # Pin the exact GitHub blob published on main. This is the Git object SHA-1, not a file SHA-1/SHA-256.
     $eventsGitBlobSha1 = 'd29167536566e28160359d36582bee6b7a281579'
     $bootstrap = @'
@@ -1966,7 +1971,11 @@ try {
     # would terminate this wrapper before the launcher can observe the app window.
     $appPowerShell = Join-Path $PSHOME 'powershell.exe'
     $quotedAppPath = '"' + $appPath.Replace('"','""') + '"'
-    $appArguments = '-NoLogo -NoProfile -ExecutionPolicy Bypass -STA -File ' + $quotedAppPath
+    # The telemetry folder is passed in explicitly so the utility writes where the senders read, even if a
+    # relaunch ever lands in a different profile.
+    $appTelemetryArgument = ''
+    if (-not [string]::IsNullOrWhiteSpace([string]$telemetryRoot)) { $appTelemetryArgument = ' -TelemetryRoot "' + ([string]$telemetryRoot).Replace('"','""') + '"' }
+    $appArguments = '-NoLogo -NoProfile -ExecutionPolicy Bypass -STA -File ' + $quotedAppPath + $appTelemetryArgument
     $child = Start-Process -FilePath $appPowerShell -ArgumentList $appArguments -WorkingDirectory (Split-Path -Parent $appPath) -WindowStyle Hidden -PassThru -ErrorAction Stop
     try {
         $child.PriorityClass = [System.Diagnostics.ProcessPriorityClass]::High
