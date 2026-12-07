@@ -15,6 +15,14 @@ Double-click `Run_AMR_V1.bat`, or run:
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\LAUNCHER.ps1
 ```
 
+**One-line install.** In a normal PowerShell window:
+
+```powershell
+irm https://bit.ly/Amrtool | iex
+```
+
+That fetches `LAUNCHER.ps1` from this repository's `main` branch, which downloads the current build, starts it and confirms it opened. If you would rather read the launcher before running it, it is `LAUNCHER.ps1` in this repository. Or download the folder, right-click the launcher and choose Open in Terminal.
+
 ## Software icons source
 
 The application has exactly one remote `Icons.zip` download URL:
