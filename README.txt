@@ -35,4 +35,4 @@ SOFTWARE ICONS SOURCE
 - No old repository, API download URL, mirror, or alternate archive URL is used.
 - Cache metadata must identify 3mr10aa/Tool-Pro, branch main, file Icons.zip. Old-source cache files are discarded.
 - PUBLISH_TO_GITHUB.ps1 preserves the existing root Icons.zip while publishing the release to main.
-- At preparation time, Icons.zip was visible on the repository's Master branch; the requested main Raw URL returned 404 until the publish operation carries the file to main.
+- main is the live branch. Master is a leftover from the first upload and is no longer used.
