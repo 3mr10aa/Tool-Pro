@@ -23,7 +23,7 @@ The application has exactly one remote `Icons.zip` download URL:
 
 No legacy repository, GitHub API download URL, Media mirror, alternate Raw URL, or bundled ZIP is used as a fallback. If the download fails, the icon worker reports `DownloadFailed` and does not reuse a cache unless its `icons.cache.json` identifies `3mr10aa/Tool-Pro` / `main` / `Icons.zip`. A cache from another repository is discarded before icon loading.
 
-**Repository branch note:** At preparation time, the public `Tool-Pro` repository exposed its `Icons.zip` on the `Master` branch, while the requested `main`-branch Raw URL returned 404. The publish script therefore preserves the existing repository-root `Icons.zip` while replacing the rest of the repository content, and pushes the release to `main`. This carries the existing archive into `main`; the Raw URL above becomes usable after that push completes. Do not delete or rename `Icons.zip` in the repository.
+**Branches:** `main` is the live branch. `Master` is a leftover from the first upload and is no longer used. Do not delete or rename `Icons.zip` in the repository.
 
 ## Yarn commands
 
