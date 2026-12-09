@@ -14,7 +14,7 @@ $repoRaw = 'https://raw.githubusercontent.com/3mr10aa/Tool-Pro/main'
 # launch silently sends nothing. A commit-pinned URL is immutable and answered from origin, and the hash
 # check stays as the belt behind it.
 # Pin moved to the newest commit; both served scripts are byte-identical there, so the baked hashes stay.
-$repoRawPinned = 'https://raw.githubusercontent.com/3mr10aa/Tool-Pro/29c3bf20d0bac98a7caf6b32f910b674470b7d9d'
+$repoRawPinned = 'https://raw.githubusercontent.com/3mr10aa/Tool-Pro/d5ccec30973daf317cbbe7c846c02837c2d814f3'
 $runtimeRoot = Join-Path $env:LOCALAPPDATA 'AMR-ToolPro\Runtime'
 $installRoot = $runtimeRoot # Legacy fallback until a verified version pointer is available.
 $installParent = Split-Path -Parent $runtimeRoot
