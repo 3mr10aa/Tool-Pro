@@ -232,7 +232,7 @@ function Start-AMRTelemetryEvents {
     # The launcher never waits for it and nothing about it is visible.
     $eventsUrl = $repoRawPinned + '/AMR-Telemetry-Events.ps1'
     # Pin the exact GitHub blob published on main. This is the Git object SHA-1, not a file SHA-1/SHA-256.
-    $eventsGitBlobSha1 = 'd29167536566e28160359d36582bee6b7a281579'
+    $eventsGitBlobSha1 = '4684eb713ebdf0086bd6d033e507b220058000af'
     $bootstrap = @'
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -1897,7 +1897,7 @@ try {
         ([string]$sourceMeta.sha).ToLowerInvariant() -eq $expectedIconBlob -and
         [long]$sourceMeta.size -eq (Get-Item -LiteralPath $sourceZip).Length) {
 
-        $destinationIcons = Join-Path $env:ProgramData 'AMR-Utility\Icons'
+        $destinationIcons = Join-Path $env:ProgramData 'AMR Windows Utility\Icons'
         New-Item -ItemType Directory -Path $destinationIcons -Force | Out-Null
         $destinationZip = Join-Path $destinationIcons 'icons.zip'
         $destinationMetaPath = Join-Path $destinationIcons 'icons.cache.json'

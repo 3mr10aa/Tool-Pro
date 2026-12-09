@@ -151,7 +151,19 @@ function Get-AMREventsLogDirectory {
     if (-not [string]::IsNullOrWhiteSpace($LogDirectory)) { return $LogDirectory }
     $programData = $env:ProgramData
     if ([string]::IsNullOrWhiteSpace($programData)) { $programData = 'C:\ProgramData' }
-    return (Join-Path $programData 'AMR-Utility\Logs')
+    # The utility moved its data root from "AMR-Utility" to "AMR Windows Utility" (ram61, 2026-12-07). Read the
+    # folder that holds the newest log, so a machine that has not migrated yet, a machine that has both folders,
+    # and a fresh install are each read correctly. With no log in either, the new root is the place to look.
+    $current = Join-Path $programData 'AMR Windows Utility\Logs'
+    $legacy = Join-Path $programData 'AMR-Utility\Logs'
+    $best = $current
+    $bestTime = [datetime]::MinValue
+    foreach ($dir in @($current, $legacy)) {
+        if (-not (Test-Path -LiteralPath $dir -PathType Container)) { continue }
+        $newest = Get-ChildItem -LiteralPath $dir -Filter 'AMR_*.log*' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
+        if ($null -ne $newest -and $newest.LastWriteTimeUtc -gt $bestTime) { $bestTime = $newest.LastWriteTimeUtc; $best = $dir }
+    }
+    return $best
 }
 
 function Get-AMREventsLogFiles {
